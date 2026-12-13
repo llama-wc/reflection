@@ -52,6 +52,7 @@ pages:
     title: Virtue Ledger
     kind: Project
     url: /ledger/
+    predraw: false       # stateful app: don't boot in hidden background frame
     region: virtue-ledger
     description: Benjamin Franklin's 13 virtues as a habit tracker.
   - id: elenchus

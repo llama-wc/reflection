@@ -149,8 +149,7 @@
         if (n.kind !== 'Note') continue;
         addEdge(nodes.get('notes'), n, 'chrono');
         if (n.project) addEdge(nodes.get(n.project), n, 'relation');
-        const doc = new DOMParser().parseFromString(n.html || '', 'text/html');
-        for (const a of doc.querySelectorAll('a[href]')) addEdge(n, nodeFor(a.getAttribute('href')), 'relation');
+        for (const href of n.hrefs || []) if (typeof href === 'string' && href) addEdge(n, nodeFor(href), 'relation');
     }
     // Strings run taut and straight between the sides of their two cards that face each
     // other, the way someone would string a board by hand: of the ways that don't cross
@@ -330,6 +329,7 @@
         if (!info) return;
         Object.assign(n.titleFrame.style, { width: `${srcW}px`, height: `${srcH}px`, transform: `scale(${PAGE_W / srcW})` });
         const el = n.titleEl, r = info.rect;
+        el.style.cssText = '';
         el.replaceChildren();
         info.lines.forEach((line, i) => { if (i) el.appendChild(document.createElement('br')); el.appendChild(document.createTextNode(line)); });
         for (const [prop, value] of Object.entries(info.style)) el.style.setProperty(prop, value);
@@ -342,6 +342,7 @@
         n.titleCap = cap;
         n.titleFont = parseFloat(info.style['font-size']) || r.height;
         n.titleSrcW = srcW;
+        n.titleRect = r;
         n.titleScale = null;                 // set afresh below
         scaleTitle(n);
     }
@@ -369,6 +370,16 @@
             if (n.titleEl && n.x < x1 && n.x + CARD_W > x0 && n.y < y1 && n.y + CARD_H > y0) scaleTitle(n);
         }
     }
+    function ensureThumb(n) {
+        if (!n || !n.thumb || !n.shotImg || snapFor(n)) return;
+        const want = `/garden/thumbs/${n.id}-${theme()}.webp`;
+        if (n.shotImg.getAttribute('src') !== want) n.shotImg.src = want;
+    }
+    function ensureLive(n) {
+        if (!n || !n.live || n.live.dataset.loaded) return;
+        n.live.dataset.loaded = '1';
+        n.live.src = n.url;
+    }
     function refreshCard(n) {
         if (n.thumb) {
             const snap = snapFor(n);
@@ -377,11 +388,17 @@
                 if (n.snapImg.getAttribute('src') !== snap.url) n.snapImg.src = snap.url;
                 return drawTitle(n, snap.heading, PAGE_W, PAGE_H);
             }
+            if (n.shotImg && n.shotImg.getAttribute('src')) ensureThumb(n);
             return drawTitle(n, (data.titles[n.id] || {})[theme()], STOCK_W, STOCK_H);
         }
         try {
             const h = n.live.contentDocument && n.live.contentDocument.querySelector('h1');
-            if (!h) return;
+            if (!h) {
+                if (!n.titleRect && n.title) {
+                    n.titleEl.textContent = n.title;
+                }
+                return;
+            }
             h.style.visibility = '';
             const info = readHeading(h);
             h.style.visibility = 'hidden';      // the card shows its own, larger copy
@@ -416,11 +433,16 @@
             req.onupgradeneeded = () => req.result.createObjectStore('snapshots');
             req.onsuccess = () => resolve(req.result);
             req.onerror = () => resolve(null);
+            req.onblocked = () => resolve(null);
         } catch (e) { resolve(null); }
     });
     const withStore = (mode, fn) => snapStore.then(db => {
         if (!db) return;
-        try { fn(db.transaction('snapshots', mode).objectStore('snapshots')); } catch (e) { /* storage unavailable */ }
+        try {
+            const tx = db.transaction('snapshots', mode);
+            tx.onerror = () => {};
+            fn(tx.objectStore('snapshots'));
+        } catch (e) { /* storage unavailable */ }
     });
     withStore('readonly', store => {
         const req = store.openCursor();
@@ -436,33 +458,62 @@
     // isn't allowed to read. So fetch it directly (Latin characters only) and inline
     // the font files, once per visit, for the library to draw with.
     const fontFiles = new Map(), fontSheets = new Map();
-    const asDataUrl = blob => new Promise(resolve => {
+    const asDataUrl = blob => new Promise((resolve, reject) => {
         const reader = new FileReader();
         reader.onload = () => resolve(reader.result);
+        reader.onerror = () => reject(reader.error || new Error('FileReader failed'));
         reader.readAsDataURL(blob);
     });
     function inlineFont(url) {
-        if (!fontFiles.has(url)) fontFiles.set(url, fetch(url).then(r => r.blob()).then(asDataUrl));
+        try {
+            const parsed = new URL(url);
+            if (parsed.protocol !== 'https:' || parsed.hostname !== 'fonts.gstatic.com') return Promise.resolve('');
+        } catch { return Promise.resolve(''); }
+        if (!fontFiles.has(url)) {
+            const p = fetch(url).then(r => { if (!r.ok) throw new Error(r.status); return r.blob(); }).then(asDataUrl)
+                .catch(e => { fontFiles.delete(url); throw e; });
+            fontFiles.set(url, p);
+        }
         return fontFiles.get(url);
     }
     function pageFonts(doc) {
-        const hrefs = [...doc.querySelectorAll('link[rel="stylesheet"][href*="fonts.googleapis.com"]')].map(l => l.href);
+        const hrefs = [...doc.querySelectorAll('link[rel="stylesheet"][href]')].map(l => l.href).filter(h => {
+            try { const u = new URL(h); return u.protocol === 'https:' && u.hostname === 'fonts.googleapis.com'; }
+            catch { return false; }
+        });
         return Promise.all(hrefs.map(href => {
             if (!fontSheets.has(href)) {
-                fontSheets.set(href, fetch(href).then(r => r.text()).then(css => Promise.all(
+                const p = fetch(href).then(r => { if (!r.ok) throw new Error(r.status); return r.text(); }).then(css => Promise.all(
                     css.split(/(?=\/\* [\w-]+ \*\/)/).filter(block => block.startsWith('/* latin */')).map(async block => {
                         const m = block.match(/url\((https:[^)]+)\)/);
                         return m ? block.replace(m[1], await inlineFont(m[1])) : '';
-                    }))).then(blocks => blocks.join('\n')).catch(() => ''));
+                    }))).then(blocks => blocks.join('\n')).catch(() => { fontSheets.delete(href); return ''; });
+                fontSheets.set(href, p);
             }
             return fontSheets.get(href);
         })).then(sheets => sheets.join('\n'));
     }
 
+    // Lazily load the vendored snapshot library only when snapshots are enabled and needed.
+    let msLoader = null;
+    function loadModernScreenshot() {
+        if (window.modernScreenshot) return Promise.resolve(window.modernScreenshot);
+        if (!msLoader) {
+            msLoader = new Promise((resolve, reject) => {
+                const s = document.createElement('script');
+                s.src = '/garden/vendor/modern-screenshot.js';
+                s.onload = () => window.modernScreenshot ? resolve(window.modernScreenshot) : reject(new Error('modernScreenshot missing'));
+                s.onerror = () => reject(new Error('modern-screenshot load failed'));
+                document.head.appendChild(s);
+            }).catch(e => { msLoader = null; throw e; });
+        }
+        return msLoader;
+    }
+
     // Some privacy settings block or scramble what a page reads back from a canvas, which
     // is how a snapshot is drawn: it would come out blank or noisy. Then none are taken,
     // and cards keep their stock screenshots (see stock-off below).
-    const canSnap = !reduceMotion && !!window.modernScreenshot && (() => {
+    const canSnap = !reduceMotion && (() => {
         try {
             const c = document.createElement('canvas');
             c.width = c.height = 2;
@@ -543,12 +594,14 @@
         const heading = readHeading(h);
         heading.rect.top += win.scrollY;
         heading.rect.left += win.scrollX;
+        const ms = await loadModernScreenshot().catch(() => null);
+        if (!ms || !wanted()) return;
         const fonts = await pageFonts(doc);
         if (!wanted()) return;
         h.setAttribute('data-garden-hide', '');
         let blob;
         try {
-            blob = await modernScreenshot.domToBlob(doc.documentElement, {
+            blob = await ms.domToBlob(doc.documentElement, {
                 width: w, height: ht, scale: SNAP_SCALE, type: 'image/jpeg', quality: 0.8, timeout: 4000,
                 font: fonts ? { cssText: fonts } : false,
                 backgroundColor: win.getComputedStyle(doc.body).backgroundColor,
@@ -649,21 +702,18 @@
         const layer = n.layer = add(card, 'div', 'page-layer');
         if (n.thumb) {
             n.stock = add(layer, 'div', 'stock');
-            for (const t of ['dark', 'light']) {
-                const img = add(n.stock, 'img', `shot ${t}`);
-                img.src = `/garden/thumbs/${n.id}-${t}.jpg`;
-                img.alt = '';
-                img.decoding = 'async';
-            }
+            n.shotImg = add(n.stock, 'img', 'shot');
+            n.shotImg.alt = '';
+            n.shotImg.decoding = 'async';
             n.snapImg = add(layer, 'img', 'snap');
             n.snapImg.alt = '';
         } else {
             n.live = add(layer, 'iframe', 'live');
-            n.live.src = n.url;
             n.live.tabIndex = -1;
             n.live.setAttribute('aria-hidden', 'true');
             // Measure the heading only once the page's fonts have arrived (a fallback font is narrower)
             n.live.addEventListener('load', () => {
+                if (!n.live.dataset.loaded) return;
                 const d = n.live.contentDocument;
                 ((d && d.fonts) ? d.fonts.ready : Promise.resolve()).then(() => refreshCard(n));
             });
@@ -698,11 +748,23 @@
         return true;
     }
     nodes.forEach(placeCard);
-    // Headings change colour with the theme
-    new MutationObserver(() => setTimeout(() => {
-        nodes.forEach(refreshCard);
-        if (current && page.classList.contains('shown')) scheduleSnapshot(current);   // a picture in the new theme
-    }, 60))
+    // Headings change colour with the theme; sync same-origin iframes directly so private
+    // windows (where storage events don't fire) still update immediately.
+    new MutationObserver(() => {
+        const t = theme();
+        for (const f of kept) {
+            try { if (f.contentDocument && f.contentDocument.documentElement) f.contentDocument.documentElement.setAttribute('data-theme', t); } catch (e) {}
+        }
+        for (const n of nodes.values()) {
+            if (n.live && n.live.dataset.loaded) {
+                try { if (n.live.contentDocument && n.live.contentDocument.documentElement) n.live.contentDocument.documentElement.setAttribute('data-theme', t); } catch (e) {}
+            }
+        }
+        setTimeout(() => {
+            nodes.forEach(refreshCard);
+            if (current && page.classList.contains('shown')) scheduleSnapshot(current);   // a picture in the new theme
+        }, 60);
+    })
         .observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
 
     // ---------- camera ----------
@@ -735,7 +797,7 @@
     function overviewView() {
         const xs = regionBoxes.flatMap(b => [b.x, b.x + b.w]), ys = regionBoxes.flatMap(b => [b.y - 40, b.y + b.h]);
         const w = Math.max(...xs) - Math.min(...xs), h = Math.max(...ys) - Math.min(...ys);
-        const aspect = boardW / (boardH - BAR - 70);
+        const aspect = boardW / Math.max(100, boardH - BAR - 70);
         return [(Math.min(...xs) + Math.max(...xs)) / 2, (Math.min(...ys) + Math.max(...ys)) / 2 + 25, Math.max(w, h * aspect) * 1.08];
     }
 
@@ -744,14 +806,21 @@
     // the ones it's leaving and heading to fade back (see #board.flying). A flight to a
     // page keeps the board receded until the page has faded in over it (see open), so
     // the strings come back out of sight rather than redrawing as the camera lands.
-    function startFlight(timer) {
-        if (flight) flight.stop();
-        flight = timer;
+    function startFlight(timer, resolve) {
+        if (flight) {
+            const prev = flight;
+            flight = null;
+            prev.timer.stop();
+            if (prev.resolve) prev.resolve();
+        }
+        flight = { timer, resolve };
         board.classList.add('flying');
     }
     function endFlight({ keepReceded = false } = {}) {
-        flight.stop();
-        flight = null;
+        if (flight) {
+            flight.timer.stop();
+            flight = null;
+        }
         if (!keepReceded) board.classList.remove('flying', 'covered');
     }
     // Moves leave quickly and spend longer settling, like a hand placing something,
@@ -771,7 +840,7 @@
                 apply(interp(easeSettle(t)));
                 if (onFrame) onFrame(t);
                 if (t === 1) { endFlight(); resolve(); }
-            }));
+            }), resolve);
         });
     }
 
@@ -818,7 +887,7 @@
                 ]);
                 onFrame(t);
                 if (t === 1) { endFlight({ keepReceded: true }); resolve(); }
-            }));
+            }), resolve);
         });
     }
 
@@ -888,9 +957,14 @@
     }
     async function enterBoard() {
         free = true;
+        clearGhosts();
         toggle.setAttribute('aria-pressed', 'true');
         board.classList.add('free');
         board.setAttribute('aria-hidden', 'false');
+        for (const n of nodes.values()) {
+            ensureThumb(n);
+            ensureLive(n);
+        }
         beginLeave();
         if (current) restoreStock(current);
         await fly(overviewView());
@@ -962,7 +1036,21 @@
         const width = a.width + (b.width - a.width) * e;
         g.ghost.style.transform = `translate(${left - g.rect.left}px, ${top - g.rect.top}px) scale(${width / g.rect.width})`;
     }
-    const titleRect = n => n.titleEl.getBoundingClientRect();
+    // Analytical screen rect of a card's title from the current camera view (avoids
+    // per-frame getBoundingClientRect() forced layout during landing flight).
+    function titleRect(n) {
+        if (!n.titleRect || !n.titleSrcW) return n.titleEl.getBoundingClientRect();
+        const t = transformFor(view);
+        const r = n.titleRect;
+        const unit = (CARD_W / n.titleSrcW) * t.k;
+        const scale = n.titleScale || 1;
+        return {
+            left: t.x + n.x * t.k + r.left * unit,
+            top: t.y + n.y * t.k + r.top * unit,
+            width: r.width * unit * scale,
+            height: r.height * unit * scale,
+        };
+    }
 
     // Changes el's look at once, for the next frame only (see .cut in garden.css)
     const cut = el => {
@@ -992,7 +1080,7 @@
     // Start landing on card n while the camera is still moving: the card's title
     // becomes a ghost that step(f) carries into the new page's heading. Needs the
     // page loaded (it is measured while still transparent); null if it can't.
-    function beginLanding(n) {
+    function beginLanding(n, id) {
         clearTimeout(hidePage);
         page.hidden = false;                    // transparent until finish(), but measurable
         const h = pageHeading();
@@ -1006,10 +1094,11 @@
                 g.ghost.style.transform = 'none';
                 page.classList.add('shown');    // the page fades in around the landed heading
                 await wait(180);
-                n.el.classList.add('arrived');
-                n.el.classList.remove('handoff');
-                h.style.visibility = '';
                 g.ghost.remove();
+                h.style.visibility = '';
+                n.el.classList.remove('handoff');
+                if (id !== openId || free) return;
+                n.el.classList.add('arrived');
                 scheduleSnapshot(n);
             },
         };
@@ -1050,7 +1139,10 @@
     function loadFrame(n) {
         const want = wanted = new URL(n.url, location.origin).href;
         const have = kept.find(f => f.dataset.src === want);
-        if (have) { showFrame(have); return Promise.resolve(); }
+        if (have) {
+            showFrame(have);
+            return have._loadPromise || Promise.resolve();
+        }
         // The first page uses the frame already there; every other gets a new one (made
         // with its address already set, so it adds no history entry: Back moves between
         // cards, not inside a page)
@@ -1064,29 +1156,33 @@
             kept.unshift(f);
         }
         f.dataset.src = want;
-        return new Promise(resolve => {
+        f._loadPromise = new Promise(resolve => {
+            let timer = null;
             const done = () => {
+                clearTimeout(timer);
                 f.removeEventListener('load', done);
+                f._loadPromise = null;
                 if (f.isConnected && wanted === want) showFrame(f);
                 resolve();
             };
             f.addEventListener('load', done);
-            setTimeout(done, 4000);           // never wait forever on a slow page
+            timer = setTimeout(done, 4000);           // never wait forever on a slow page
             f.src = want;
             if (!f.isConnected) page.append(f);
         });
+        return f._loadPromise;
     }
 
     // Arriving: the card title shrinks back into the page's heading while the
     // live page fades in over the card.
-    async function arrive(n, animate) {
+    async function arrive(n, animate, id) {
         clearTimeout(hidePage);
         page.hidden = false;
         const h = pageHeading();
         scheduleSnapshot(n);
         if (!animate || !h || h.getClientRects().length === 0) {
             page.classList.add('shown');
-            n.el.classList.add('arrived');
+            if (id === openId && !free) n.el.classList.add('arrived');
             return;
         }
         const { ghost, rect } = ghostOf(h);
@@ -1096,10 +1192,11 @@
         n.el.classList.add('handoff');
         page.classList.add('shown');
         await settle(ghost.animate([{ transform: start }, { transform: 'none' }], GLIDE));
-        n.el.classList.add('arrived');          // hide the card's copy before the real heading shows
-        n.el.classList.remove('handoff');
-        h.style.visibility = '';
         ghost.remove();
+        h.style.visibility = '';
+        n.el.classList.remove('handoff');
+        if (id !== openId || free) return;
+        n.el.classList.add('arrived');          // hide the card's copy before the real heading shows
     }
 
     // The current page's strings lie on a sheet of their own, over the rest. In flight
@@ -1151,16 +1248,21 @@
         const from = current;
         markCurrent(n);
         if (from && from !== n) restoreStock(from);
+        if (!instant) {
+            ensureThumb(n);
+            ensureLive(n);
+            if (from && from !== n) { ensureThumb(from); ensureLive(from); }
+        }
         if (instant) {
             hideStock(n);
             apply(focusView(n));
             await loadFrame(n);
-            return arrive(n, false);
+            return arrive(n, false, id);
         }
         if (reduceMotion) {
             hideStock(n);
             await Promise.all([fly(focusView(n)), loadFrame(n)]);
-            if (id === openId && !free) await arrive(n, false);
+            if (id === openId && !free) await arrive(n, false, id);
             return;
         }
         // The new page loads while the camera travels (once the old one has faded),
@@ -1187,7 +1289,7 @@
         await travel(focusView(n), () => loaded, t => {
             if (!closing && t >= 0.45 && id === openId) { closing = true; hideStock(n); }
             if (!landing && loaded && t >= LAND_START && t < 0.9 && id === openId) {
-                landing = beginLanding(n);
+                landing = beginLanding(n, id);
                 landFrom = t;
             }
             if (landing) landing.step((t - landFrom) / (1 - landFrom));
@@ -1196,7 +1298,7 @@
         if (landing) { await landing.finish(); return settle(); }
         await loading;                          // a slow page: glide in once it's ready
         if (id !== openId || free) return;
-        await arrive(n, true);
+        await arrive(n, true, id);
         settle();
     }
 
@@ -1220,7 +1322,8 @@
         doc.addEventListener('click', e => {
             const a = e.target.closest && e.target.closest('a[href]');
             if (!a || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey) return;
-            const url = new URL(a.getAttribute('href'), doc.baseURI);
+            let url;
+            try { url = new URL(a.getAttribute('href'), doc.baseURI); } catch { return; }
             if (!/^https?:$/.test(url.protocol) || a.target === '_blank') return;   // mailto:, new tabs: leave alone
             if (url.pathname === new URL(doc.baseURI).pathname && url.hash) return;   // in-page anchors
             e.preventDefault();
@@ -1230,8 +1333,8 @@
     }); }
     wire(frame);
 
-    toggle.addEventListener('click', () => (free ? open(current) : enterBoard()));
-    document.addEventListener('keydown', e => { if (e.key === 'Escape' && free) open(current); });
+    toggle.addEventListener('click', () => (free ? (current && open(current)) : enterBoard()));
+    document.addEventListener('keydown', e => { if (e.key === 'Escape' && free && current) open(current); });
     let resizeTimer = null;
     window.addEventListener('resize', () => {
         measureBoard();

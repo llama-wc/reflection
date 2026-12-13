@@ -3,6 +3,8 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="referrer" content="strict-origin-when-cross-origin">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self' https://cdn.jsdelivr.net blob:; base-uri 'self'; form-action 'self'; object-src 'none'">
     <title>Movie Ratings Dashboard | Mac Wall</title>
     <meta name="description" content="Explore 33.8 million MovieLens ratings by director, actor and genre, right in your browser.">
     <link rel="icon" href="/favicon.svg" type="image/svg+xml">
@@ -12,9 +14,11 @@
     <meta property="og:url" content="https://mac-wall.com/movie-reviews.html">
     <meta property="og:image" content="https://mac-wall.com/og-image.png">
     <meta name="twitter:card" content="summary_large_image">
-    <script src="/theme.js"></script>
+    <script src="/theme.js?v=2"></script>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Oswald:wght@500;700&family=Inter:wght@400;500;700&display=swap" rel="stylesheet">
-    <script src="/garden/vendor/d3.v7.min.js"></script>
+    <script src="/garden/vendor/d3.v7.min.js" defer></script>
 
     <style>
         /* Rating bands: poor / fair / good / great. "-ink" is the readable text colour on each. */
@@ -95,19 +99,31 @@
 
         .autocomplete-overlay {
             position: absolute; top: 100%; left: 0; right: 0;
-            background: #1e1e1e; border: 1px solid #333; border-top: none;
+            background: var(--panel-bg); border: 1px solid var(--border-color); border-top: none;
             max-height: 250px; overflow-y: auto; z-index: 9999;
-            border-radius: 0 0 6px 6px; box-shadow: 0 15px 35px rgba(0,0,0,0.9);
+            border-radius: 0 0 6px 6px; box-shadow: 0 15px 35px rgba(0,0,0,0.45);
             display: none; flex-direction: column; margin-top: 2px;
         }
         .autocomplete-item {
-            padding: 12px 15px; border-bottom: 1px solid #2a2a2a;
-            cursor: pointer; color: #e0e0e0; font-size: 14px; font-family: 'Inter', sans-serif;
+            padding: 12px 15px; border-bottom: 1px solid var(--border-color);
+            cursor: pointer; color: var(--text-main); font-size: 14px; font-family: 'Inter', sans-serif;
         }
         .autocomplete-item:last-child { border-bottom: none; }
-        .autocomplete-kind { float: right; margin-left: 12px; color: #888; font-size: 12px; }
+        .autocomplete-kind { float: right; margin-left: 12px; color: var(--text-muted); font-size: 12px; }
         .autocomplete-item:hover .autocomplete-kind { color: #fff; }
-        .autocomplete-item:hover, .autocomplete-item:active { background: #ff4b4b; color: #fff; }
+        .autocomplete-item:hover, .autocomplete-item:active { background: var(--accent-color); color: #fff; }
+        #scoreFilter {
+            background: var(--bg-color); color: var(--text-main);
+            border: 1px solid var(--border-color); padding: 12px 15px; border-radius: 4px;
+            font-family: 'Inter', sans-serif; box-sizing: border-box;
+            margin: 0; font-size: 14px; flex: 1; min-width: 150px;
+        }
+        #clear-trend-btn {
+            display: none; background: none; border: none; padding: 0;
+            font: 700 12px 'Inter', sans-serif; color: var(--accent-color);
+            cursor: pointer; text-transform: none; margin-left: 15px;
+        }
+        #clear-trend-btn:hover, #clear-trend-btn:focus-visible { text-decoration: underline; }
 
         #main-stage {
             display: grid; 
@@ -185,11 +201,12 @@
         #records-status { color: var(--text-muted); font-size: 13px; text-align: right; min-width: 220px; }
         .records-progress { height: 4px; background: var(--border-color); border-radius: 2px; margin-top: 8px; overflow: hidden; }
         .records-progress div { height: 100%; width: 0; background: var(--accent-color); transition: width 0.2s ease; }
-        #records-load-btn, .records-pager button {
+        #records-load-btn, #records-cancel-btn, .records-pager button {
             background: none; color: var(--text-main); border: 1px solid var(--border-color);
             padding: 8px 14px; border-radius: 4px; cursor: pointer; font-family: 'Inter', sans-serif; font-size: 13px;
         }
-        #records-load-btn { border-color: var(--accent-color); color: var(--accent-color); font-weight: 700; }
+        #records-load-btn { border-color: var(--accent-color); color: var(--accent-color); font-weight: 700; margin-top: 6px; }
+        #records-cancel-btn { margin-top: 6px; }
         .records-pager button:disabled { opacity: 0.35; cursor: default; }
         #records-user-chip {
             display: none; margin-top: 15px; align-self: flex-start;
@@ -289,7 +306,7 @@
                 <div>
                     <h3 class="chart-title" style="margin-bottom: 5px;">
                         Ratings over time
-                        <span id="clear-trend-btn" style="display:none; font-size:12px; color:var(--accent-color); cursor:pointer; text-transform:none; margin-left: 15px;">✖ Clear selected years</span>
+                        <button type="button" id="clear-trend-btn">✖ Clear selected years</button>
                     </h3>
                     <p style="color: var(--text-muted); font-size: 13px; margin-top: 0;">Average rating by year. The shaded area is wider in years with more reviews.</p>
                 </div>
@@ -313,7 +330,8 @@
                 <div id="records-status">
                     <span id="records-status-text">The full set is 33.8 million ratings.</span>
                     <div class="records-progress" id="records-progress" hidden><div></div></div>
-                    <button id="records-load-btn" hidden>Load all 33.8 million ratings (81 MB)</button>
+                    <button type="button" id="records-load-btn" hidden>Load all 33.8 million ratings (81 MB)</button>
+                    <button type="button" id="records-cancel-btn" hidden>Cancel</button>
                 </div>
             </div>
             <button id="records-user-chip"></button>
@@ -362,8 +380,8 @@
 
     </div>
 
-    <!-- If the script or the DuckDB engine it imports from jsDelivr can't load, say so instead of "Loading…" forever -->
-    <script type="module" src="dashboard.js?v=11" onerror="document.getElementById('loading-overlay').innerText = 'The dashboard couldn\'t load its engine. Please check your connection and reload the page.'"></script>
+    <!-- Script-load error fallback is handled by /theme.js?v=2 (keeps CSP script-src 'self') -->
+    <script type="module" src="dashboard.js?v=12" data-onerror-target="loading-overlay" data-onerror-text="The dashboard couldn't load its engine. Please check your connection and reload the page."></script>
 
 </body>
 </html>

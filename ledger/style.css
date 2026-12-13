@@ -128,7 +128,7 @@ body {
     position: fixed; inset: 0; background: rgba(0, 0, 0, 0.85); backdrop-filter: blur(8px); z-index: 9999;
     display: flex; justify-content: center; align-items: center; opacity: 1; transition: opacity 0.3s;
 }
-#virtue-ledger-app .vl-modal.hidden { opacity: 0; pointer-events: none; }
+#virtue-ledger-app .vl-modal.hidden { opacity: 0; pointer-events: none; visibility: hidden; }
 #virtue-ledger-app .modal-content {
     background: var(--modal-bg); width: 95%; max-width: 1000px; height: 85vh; 
     border: 1px solid var(--border-color); border-radius: 12px; padding: 40px; box-sizing: border-box;

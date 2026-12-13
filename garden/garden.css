@@ -125,7 +125,6 @@ body { background: var(--bg); color: var(--text); font-family: 'Inter', sans-ser
 .card.has-snap .snap { display: block; }
 .card.has-snap .stock { display: none; }
 .card .title-frame { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
-:root[data-theme="dark"] .card .shot.light, :root[data-theme="light"] .card .shot.dark { display: none; }
 .card iframe.live { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
 /* Dim the page so its enlarged heading reads clearly. Once the heading starts gliding into
    the page (handoff) the dimming lifts, so the page fades in over a card that already looks
@@ -168,7 +167,7 @@ body.booting #page { transition: none; }
 #chrome {
     position: fixed; left: 0; right: 0; bottom: 0; height: 52px; box-sizing: border-box;
     display: flex; align-items: center; justify-content: flex-end; gap: 16px; padding: 0 20px;
-    background: var(--chrome); border-top: 1px solid var(--card-line); backdrop-filter: blur(6px); z-index: 10;
+    background: var(--chrome); border-top: 1px solid var(--card-line); z-index: 10;
 }
 #controls { display: flex; gap: 10px; flex: none; }
 #controls button {

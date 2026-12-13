@@ -1,0 +1,14 @@
+Vendored DuckDB-WASM JS client and Web Workers (Hybrid Option B):
+
+- @duckdb/duckdb-wasm@1.32.0 (MIT License, https://github.com/duckdb/duckdb-wasm)
+  - duckdb-browser.mjs
+  - duckdb-browser-eh.worker.js
+  - duckdb-browser-mvp.worker.js
+- apache-arrow@17.0.0 (Apache-2.0 License) — npm_apache-arrow_17.0.0_esm.mjs
+- flatbuffers@24.3.25 (Apache-2.0 License) — npm_flatbuffers_24.3.25_esm.mjs
+- tslib@2.6.3 (0BSD License) — npm_tslib_2.6.3_esm.mjs
+
+Large .wasm binaries remain on pinned jsDelivr URLs (under Cloudflare Pages' 25 MiB limit)
+and are verified via native Fetch Subresource Integrity (SRI) in dashboard.js:
+- duckdb-eh.wasm  (34,242,586 bytes): sha384-hw3GjeJZY5QapQ8mwqMHXBPVmTLO+jKm5dlDwkGsEfjyu/HcXx1d0Rwlr/ZAShjq
+- duckdb-mvp.wasm (39,362,651 bytes): sha384-aPxDmtovNQyMTy8S7zolNUiHoQNvtkLGOWJdPtQpW1T52DQuqeGutmEdb0ycBoNs

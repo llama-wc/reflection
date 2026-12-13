@@ -17,7 +17,6 @@
 !/crumbs.css
 !/dashboard.js
 !/favicon.svg
-!/global-radar.html
 !/index.html
 !/movie-reviews.html
 !/og-image.png
@@ -32,6 +31,7 @@
 !/garden/
 !/ledger/
 !/notes/
+!/vendor/
 
 # Data the site reads, and the weekly job that rebuilds it
 !/movies.parquet

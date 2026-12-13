@@ -26,7 +26,12 @@
     box-sizing: border-box;
     margin: 0;
     padding: 0;
+}
+html.theme-switching body, html.theme-switching header, html.theme-switching .logic-router, html.theme-switching .input-area, html.theme-switching .message, html.theme-switching .router-card {
     transition: background-color 0.3s ease, color 0.3s ease, border-color 0.3s ease;
+}
+@media (prefers-reduced-motion: reduce) {
+    *, html.theme-switching * { transition: none !important; animation: none !important; }
 }
 
 body {
@@ -292,7 +297,7 @@ input[type="text"]:focus {
 
 /* Short screens (a phone sideways): the heading and status share one line, and
    the argument panel drops its titles, to leave the chat room. */
-@media (max-height: 500px) {
+@media (max-height: 500px) and (orientation: landscape) {
     header { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem 1rem; padding: 0.5rem 1rem; }
     .header-content { min-width: 0; }
     h1 { font-size: 20px; }

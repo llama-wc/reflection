@@ -3,6 +3,8 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="referrer" content="strict-origin-when-cross-origin">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self' https://elenchus.mac-wall.com https://cloudflareinsights.com; base-uri 'self'; form-action 'self'; object-src 'none'">
     <title>Elenchus Engine | Mac Wall</title>
     <meta name="description" content="An AI Socratic tutor that challenges your reasoning and tracks the logic of the argument as you go.">
     <link rel="icon" href="/favicon.svg" type="image/svg+xml">
@@ -12,10 +14,12 @@
     <meta property="og:url" content="https://elenchus.mac-wall.com/elenchus/">
     <meta property="og:image" content="https://mac-wall.com/og-image.png">
     <meta name="twitter:card" content="summary_large_image">
-    <script src="/theme.js"></script>
-    <link rel="stylesheet" href="style.css?v=2">
+    <script src="/theme.js?v=2"></script>
+    <link rel="stylesheet" href="style.css?v=3">
     <link rel="stylesheet" href="/crumbs.css">
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;800&family=JetBrains+Mono:wght@400;700&family=Oswald:wght@500;700&display=swap" rel="stylesheet">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=JetBrains+Mono:wght@400;700&family=Oswald:wght@500;700&display=swap" rel="stylesheet">
 </head>
 <body>
     <header>
@@ -33,13 +37,13 @@
 
     <main class="container">
         <section class="chat-section">
-            <div id="chat-box">
+            <div id="chat-box" aria-live="polite">
                 <div id="loading-indicator" style="display: none;">
                     <span class="dot"></span><span class="dot"></span><span class="dot"></span>
                 </div>
             </div>
             <div class="input-area">
-                <input type="text" id="user-input" placeholder="State an idea or ask a question…" maxlength="1000" disabled>
+                <input type="text" id="user-input" aria-label="Your idea or reply" placeholder="State an idea or ask a question…" maxlength="1000" disabled>
                 <button id="send-btn" disabled>SEND</button>
             </div>
         </section>
@@ -48,12 +52,12 @@
             <h2>ARGUMENT SO FAR</h2>
             
             <div class="router-card highlight-card">
-                <div class="card-header">UPDATES AS YOU CONVERSE</div>
-                <div id="track-updated" class="card-content monospace">Your argument will appear here.</div>
+                <div class="card-header" id="ledger-header">UPDATES AS YOU CONVERSE</div>
+                <div id="track-updated" class="card-content monospace" aria-live="polite">Your argument will appear here.</div>
             </div>
         </section>
     </main>
 
-    <script src="main.js?v=6"></script>
+    <script src="main.js?v=7"></script>
 </body>
 </html>

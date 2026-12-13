@@ -24,9 +24,9 @@ description: Notes by Mac Wall on data projects, the decisions behind them, and 
                 {%- if post.author == "claude" %}
                 <p class="ai-stamp ai-stamp-small">AI-generated text<span>Claude</span></p>
                 {%- endif %}
-                <a class="note-link" href="{{ post.url }}">{{ post.title }}</a>
-                {%- if post.description %}<p>{{ post.description }}</p>{% endif %}
-                {%- if project %}<span class="project-chip">{{ project.name }}</span>{% endif %}
+                <a class="note-link" href="{{ post.url }}">{{ post.title | escape }}</a>
+                {%- if post.description %}<p>{{ post.description | escape }}</p>{% endif %}
+                {%- if project %}<span class="project-chip">{{ project.name | escape }}</span>{% endif %}
             </div>
         </li>
         {%- endfor %}

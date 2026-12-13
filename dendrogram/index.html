@@ -3,6 +3,8 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="referrer" content="strict-origin-when-cross-origin">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https://images.phylopic.org https://www.phylopic.org https://api.phylopic.org; connect-src 'self' https://api.opentreeoflife.org https://paleobiodb.org https://api.phylopic.org; base-uri 'self'; form-action 'self'; object-src 'none'">
     <title>Dendrogram | Mac Wall</title>
     <meta name="description" content="The tree of life as dendrites along four billion years: every living family, weighted by how many of its living species science has named, in front of the cloud of species we think exist but haven't described.">
     <link rel="icon" href="/favicon.svg" type="image/svg+xml">
@@ -12,14 +14,17 @@
     <meta property="og:url" content="https://mac-wall.com/dendrogram/">
     <meta property="og:image" content="https://mac-wall.com/og-image.png">
     <meta name="twitter:card" content="summary_large_image">
-    <script src="/theme.js"></script>
+    <script src="/theme.js?v=2"></script>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link rel="preload" href="data/tree.json?v=72" as="fetch" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Caveat:wght@500;700&family=Inter:ital,wght@0,400;0,500;0,600;1,400&family=Oswald:wght@500;700&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="/crumbs.css">
-    <link rel="stylesheet" href="style.css?v=24">
+    <link rel="stylesheet" href="style.css?v=25">
 </head>
 <body>
     <!-- The pen's edge: a little displacement by noise, so lines aren't machine-perfect -->
-    <svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+    <svg class="svg-defs" width="0" height="0" aria-hidden="true" focusable="false">
         <filter id="ink-filter" x="-1%" y="-1%" width="102%" height="102%" color-interpolation-filters="sRGB">
             <feTurbulence type="fractalNoise" baseFrequency="0.75" numOctaves="2" seed="3" result="fibres"/>
             <feDisplacementMap in="SourceGraphic" in2="fibres" scale="0.7" xChannelSelector="R" yChannelSelector="G" result="edge"/>
@@ -39,7 +44,7 @@
     <div class="toolbar" role="toolbar" aria-label="Chart controls">
         <div class="search">
             <label for="search" class="visually-hidden">Find a species or group to select</label>
-            <input id="search" type="search" placeholder="Search all life: human, oak, T. rex…" autocomplete="off" spellcheck="false" aria-controls="search-results" aria-expanded="false">
+            <input id="search" type="search" role="combobox" aria-autocomplete="list" placeholder="Search all life: human, oak, T. rex…" autocomplete="off" spellcheck="false" aria-controls="search-results" aria-expanded="false">
             <ul id="search-results" role="listbox" hidden></ul>
         </div>
         <div class="seg" role="group" aria-label="Undescribed species estimate">
@@ -155,7 +160,7 @@
         </details>
     </article>
 
-    <script src="/garden/vendor/d3.v7.min.js"></script>
-    <script src="app.js?v=71"></script>
+    <script src="/garden/vendor/d3.v7.min.js" defer></script>
+    <script src="app.js?v=72" defer></script>
 </body>
 </html>

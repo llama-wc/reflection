@@ -1,12 +1,14 @@
+import argparse
 import hashlib
-import polars as pl
-import requests
-import zipfile
 import io
 import os
 import sys
 import time
+import zipfile
 from datetime import date, timedelta
+
+import polars as pl
+import requests
 
 # 1. SECURE API KEY FROM GITHUB SECRETS
 # Accepts either a v3 API key or a v4 read access token.
@@ -22,6 +24,7 @@ ML_DIR = "raw_data/ml-latest"
 # standard trust stores lack, so the download falls back to an unverified
 # connection and this hash is what proves the file is intact.
 ML_SHA256 = "66a9e518c747d76b241d9a859b001a2619d3ed1672ceef599eb50daf73a7b4a3"
+ML_NEEDED = ("ml-latest/ratings.csv", "ml-latest/movies.csv", "ml-latest/links.csv")
 
 # Only the most-rated movies get TMDB metadata; keeps movies.parquet small.
 TOP_N_MOVIES = 2500
@@ -29,6 +32,7 @@ CAST_SIZE = 3
 MISSING = "N/A"
 META_COLS = ["director", "cast", "studio", "runtime", "description"]
 MOVIE_COLS = ["movieId", "title_clean", "release_year", "genres", *META_COLS]
+MOVIES_ALL_COLS = [*MOVIE_COLS, "source", "tmdb_score", "tmdb_votes"]
 
 # MovieLens stops at its snapshot date, so newer films come from TMDB with
 # TMDB's community score instead of individual ratings. They're stored in
@@ -38,6 +42,7 @@ SUPPLEMENT_SIZE = 500
 SUPPLEMENT_MIN_VOTES = 50
 # TMDB genre names that differ from MovieLens's, so the genre filter lines up.
 GENRE_TO_MOVIELENS = {"Science Fiction": "Sci-Fi", "Family": "Children", "Music": "Musical"}
+RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 
 session = requests.Session()
 if TMDB_API_KEY and TMDB_API_KEY.startswith("eyJ"):
@@ -46,18 +51,48 @@ elif TMDB_API_KEY:
     session.params = {"api_key": TMDB_API_KEY}
 
 
+def parse_retry_after(header_val, fallback):
+    if not header_val:
+        return min(30, fallback)
+    try:
+        return min(60, max(1, int(float(header_val))))
+    except ValueError:
+        return min(30, fallback)
+
+
 def tmdb_get(path, **params):
-    """GET a TMDB endpoint, backing off on rate limits. Returns None on 404."""
+    """GET a TMDB endpoint with retries on 429/5xx/timeouts. Returns None on 404.
+
+    Never lets requests.HTTPError propagate with its URL, so a v3 ?api_key= query
+    parameter can never appear in public GitHub Actions logs.
+    """
+    last_status = "network error"
     for attempt in range(5):
-        res = session.get(f"{TMDB_BASE}{path}", params=params, timeout=20)
-        if res.status_code == 429:
-            time.sleep(int(res.headers.get("Retry-After", 2 ** attempt)))
-            continue
+        try:
+            res = session.get(f"{TMDB_BASE}{path}", params=params, timeout=20)
+        except requests.RequestException as exc:
+            last_status = type(exc).__name__
+            if attempt < 4:
+                time.sleep(min(30, 2 ** attempt))
+                continue
+            raise RuntimeError(f"TMDB request failed for {path}: {last_status}") from None
+
         if res.status_code == 404:
             return None
-        res.raise_for_status()
-        return res.json()
-    raise RuntimeError(f"TMDB kept rate limiting {path}")
+        if res.status_code in RETRYABLE_STATUS:
+            last_status = f"HTTP {res.status_code}"
+            if attempt < 4:
+                wait_s = parse_retry_after(res.headers.get("Retry-After"), 2 ** attempt)
+                time.sleep(wait_s)
+                continue
+            raise RuntimeError(f"TMDB request failed for {path}: {last_status}") from None
+        if not res.ok:
+            raise RuntimeError(f"TMDB request failed for {path}: HTTP {res.status_code}") from None
+        try:
+            return res.json()
+        except ValueError:
+            raise RuntimeError(f"TMDB returned invalid JSON for {path}") from None
+    raise RuntimeError(f"TMDB request failed for {path}: {last_status}") from None
 
 
 def parse_details(d, kind):
@@ -66,11 +101,11 @@ def parse_details(d, kind):
     if kind == "movie":
         directors = [c["name"] for c in credits.get("crew", []) if c.get("job") == "Director"]
         runtime = d.get("runtime")
-        date = d.get("release_date")
+        date_str = d.get("release_date")
     else:
         directors = [c["name"] for c in d.get("created_by", [])]
         runtime = (d.get("episode_run_time") or [None])[0]
-        date = d.get("first_air_date")
+        date_str = d.get("first_air_date")
     cast = [c["name"] for c in credits.get("cast", [])[:CAST_SIZE]]
     studios = d.get("production_companies") or d.get("networks") or []
     return {
@@ -79,7 +114,7 @@ def parse_details(d, kind):
         "studio": studios[0]["name"] if studios else MISSING,
         "runtime": f"{runtime} min" if runtime else MISSING,
         "description": d.get("overview") or MISSING,
-        "tmdb_year": date[:4] if date else None,
+        "tmdb_year": date_str[:4] if date_str else None,
     }
 
 
@@ -112,36 +147,88 @@ def clean_titles(df):
     )
 
 
-def build_ratings(ratings_csv, movies_csv):
-    """Build the three ratings-side files the dashboard loads.
+def safe_extract_movielens(zip_bytes, dest_dir="raw_data"):
+    """Extract only the three CSVs we need, validating every path stays inside dest_dir."""
+    os.makedirs(dest_dir, exist_ok=True)
+    base_real = os.path.realpath(dest_dir)
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as z:
+        names = set(z.namelist())
+        for member in ML_NEEDED:
+            if member not in names:
+                raise RuntimeError(f"Expected {member} in MovieLens archive")
+            if os.path.isabs(member) or ".." in member.split("/"):
+                raise RuntimeError(f"Unsafe zip member path: {member}")
+            target = os.path.realpath(os.path.join(base_real, member))
+            if not target.startswith(base_real + os.sep):
+                raise RuntimeError(f"Zip member escapes {dest_dir}: {member}")
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with z.open(member) as src, open(target, "wb") as dst:
+                while chunk := src.read(1024 * 1024):
+                    dst.write(chunk)
 
-    - ratings_summary: one row per (movie, year, rating) with a count `n`.
-      ~3MB; drives the score, trend chart and filters as soon as the page opens.
-    - ratings_full: every individual rating (user, movie, rating, date).
-      ~80MB; downloaded in the background for the raw records table. Sorting
-      by user then date is what gets it under GitHub's 100MB file limit.
-    - titles: every MovieLens title, so records for movies outside the
-      enriched top N still show a name.
+
+def write_parquet_atomic(df, path, **kwargs):
+    tmp = f"{path}.tmp"
+    try:
+        df.write_parquet(tmp, **kwargs)
+        os.replace(tmp, path)
+    except Exception:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        raise
+
+
+def build_ratings(ratings_csv, movies_csv, links_csv):
+    """Build the three ratings-side files the dashboard loads, plus top_ids.
+
+    - ratings_summary: one row per (movieId, review_year) with (rating_sum, n);
+      movies outside TOP_N_MOVIES are rolled into movieId = 0 per year (~200 KB).
+    - ratings_full: every individual rating (user, movie, rating, date), ~80 MB.
+    - titles: every MovieLens title plus nullable tmdbId (so weekly TMDB runs
+      can skip downloading MovieLens altogether).
     """
     ratings = pl.read_csv(ratings_csv, schema_overrides={
         "userId": pl.Int32, "movieId": pl.Int32, "rating": pl.Float32, "timestamp": pl.Int64,
     }).with_columns(pl.from_epoch("timestamp", time_unit="s").alias("ts"))
+
+    # Compute TOP_N_MOVIES before rolling non-top movies into movieId = 0.
+    top_ids = (
+        ratings.group_by("movieId").agg(pl.len().alias("len"))
+        .sort(["len", "movieId"], descending=[True, False])
+        .head(TOP_N_MOVIES)
+        .select("movieId")
+    )
+    top_id_list = top_ids["movieId"].to_list()
 
     full = (
         ratings.select("userId", "movieId", "rating", pl.col("ts").dt.date().alias("date"))
         .sort(["userId", "date", "movieId"])
     )
     summary = (
-        ratings.group_by("movieId", pl.col("ts").dt.year().alias("review_year"), "rating")
-        .agg(pl.len().cast(pl.Int32).alias("n"))
-        .sort(["movieId", "review_year", "rating"])
+        ratings.with_columns(
+            pl.when(pl.col("movieId").is_in(top_id_list))
+            .then(pl.col("movieId"))
+            .otherwise(pl.lit(0, dtype=pl.Int32))
+            .alias("summary_movieId")
+        )
+        .group_by(pl.col("summary_movieId").alias("movieId"), pl.col("ts").dt.year().alias("review_year"))
+        .agg(
+            pl.col("rating").cast(pl.Float64).sum().alias("rating_sum"),
+            pl.len().cast(pl.Int32).alias("n"),
+        )
+        .sort(["movieId", "review_year"])
     )
+    links = pl.read_csv(links_csv, schema_overrides={"movieId": pl.Int32, "tmdbId": pl.Int32}).select("movieId", "tmdbId")
     titles = (
         clean_titles(pl.read_csv(movies_csv, schema_overrides={"movieId": pl.Int32}))
-        .select("movieId", "title_clean", "release_year")
+        .join(links, on="movieId", how="left")
+        .select("movieId", "title_clean", "release_year", "tmdbId")
         .sort("movieId")
     )
-    return full, summary, titles
+    return full, summary, titles, top_ids
 
 
 def is_complete(row):
@@ -154,8 +241,11 @@ def fetch_supplement(known_tmdb_ids, cache):
     Details (director, cast, ...) are cached from the previous build; the
     score and vote count come fresh from the discover listing every run.
     """
+    genres_res = tmdb_get("/genre/movie/list")
+    if not genres_res or "genres" not in genres_res:
+        raise RuntimeError("TMDB /genre/movie/list returned no genres")
     genre_names = {g["id"]: GENRE_TO_MOVIELENS.get(g["name"], g["name"])
-                   for g in tmdb_get("/genre/movie/list")["genres"]}
+                   for g in genres_res["genres"]}
     after = (date.fromisoformat(ML_SNAPSHOT_DATE) + timedelta(days=1)).isoformat()
     today = date.today().isoformat()
 
@@ -166,8 +256,10 @@ def fetch_supplement(known_tmdb_ids, cache):
             "sort_by": "vote_count.desc", "vote_count.gte": SUPPLEMENT_MIN_VOTES,
             "include_adult": "false", "page": page,
         })
+        if not listing or "results" not in listing:
+            raise RuntimeError(f"TMDB /discover/movie page {page} returned no results")
         picks += [m for m in listing["results"] if m["id"] not in known_tmdb_ids]
-        if page >= min(listing["total_pages"], 500):
+        if page >= min(listing.get("total_pages", page), 500):
             break
         page += 1
 
@@ -197,18 +289,72 @@ def fetch_supplement(known_tmdb_ids, cache):
 
 def write_outputs(ratings_full, ratings_summary, titles):
     # Row groups of 1M let DuckDB-Wasm decode the full file in parallel chunks.
-    ratings_full.write_parquet("ratings_full.parquet", compression="zstd", compression_level=19, row_group_size=1_000_000)
-    ratings_summary.write_parquet("ratings_summary.parquet", compression="zstd")
-    titles.write_parquet("titles.parquet", compression="zstd")
+    write_parquet_atomic(ratings_full, "ratings_full.parquet", compression="zstd", compression_level=19, row_group_size=1_000_000)
+    write_parquet_atomic(ratings_summary, "ratings_summary.parquet", compression="zstd")
+    write_parquet_atomic(titles, "titles.parquet", compression="zstd")
+
+
+def can_skip_movielens(rebuild_flag):
+    """Fast path is taken only when all 4 files, schemas, and MovieLens row counts are intact."""
+    if rebuild_flag:
+        return False
+    required = ("ratings_full.parquet", "ratings_summary.parquet", "titles.parquet", "movies.parquet")
+    if not all(os.path.exists(p) for p in required):
+        return False
+    try:
+        titles_schema = pl.read_parquet_schema("titles.parquet")
+        summary_schema = pl.read_parquet_schema("ratings_summary.parquet")
+        if "tmdbId" not in titles_schema or "rating_sum" not in summary_schema:
+            return False
+        prev_movies = pl.read_parquet("movies.parquet")
+        if not set(MOVIES_ALL_COLS) <= set(prev_movies.columns):
+            return False
+        ml_count = prev_movies.filter(pl.col("source") == "MovieLens").height
+        return ml_count >= TOP_N_MOVIES
+    except Exception:
+        return False
 
 
 def main():
+    parser = argparse.ArgumentParser(description="Build Parquet datasets for mac-wall.com Movie Ratings Dashboard.")
+    parser.add_argument("--rebuild-movielens", action="store_true", help="Force re-downloading and rebuilding MovieLens Parquet files.")
+    args = parser.parse_args()
+
     if not TMDB_API_KEY:
         # Without enrichment we'd overwrite movies.parquet with bare MovieLens
         # rows and break the dashboard, so fail before touching any files.
         sys.exit("❌ TMDB_API_KEY is not set; refusing to rebuild the Parquet files.")
 
     print("🚀 Starting Data Pipeline...")
+
+    # Reuse metadata from the previous build so reruns only call TMDB for
+    # new movies or ones that came back incomplete last time.
+    cache = {}
+    prev_movies = None
+    if os.path.exists("movies.parquet"):
+        prev_movies = pl.read_parquet("movies.parquet")
+        if set(MOVIE_COLS) <= set(prev_movies.columns):
+            cache = {r["movieId"]: r for r in prev_movies.iter_rows(named=True) if is_complete(r)}
+
+    if can_skip_movielens(args.rebuild_movielens):
+        print("⚡ MovieLens Parquet files & schemas up to date; refreshing TMDB supplement only.")
+        rows = [
+            {c: r[c] for c in MOVIES_ALL_COLS}
+            for r in prev_movies.filter(pl.col("source") == "MovieLens").iter_rows(named=True)
+        ]
+        known_tmdb_ids = set(pl.read_parquet("titles.parquet", columns=["tmdbId"])["tmdbId"].drop_nulls())
+        missing_director = sum(r["director"] == MISSING for r in rows)
+        if missing_director > len(rows) * 0.02:
+            sys.exit(f"❌ {missing_director} of {len(rows)} MovieLens movies have no director; not writing output.")
+        rows += fetch_supplement(known_tmdb_ids, cache)
+        enriched = pl.DataFrame(rows, schema={
+            "movieId": pl.Int64, "title_clean": pl.String, "release_year": pl.String, "genres": pl.String,
+            **{c: pl.String for c in META_COLS},
+            "source": pl.String, "tmdb_score": pl.Float64, "tmdb_votes": pl.Int64,
+        })
+        write_parquet_atomic(enriched, "movies.parquet", compression="zstd")
+        print("✅ Weekly TMDB supplement refresh complete.")
+        return
 
     # DOWNLOAD AND EXTRACT RAW DATA
     print(f"Downloading {ML_URL}...")
@@ -223,36 +369,23 @@ def main():
     if digest != ML_SHA256:
         sys.exit(f"❌ {ML_URL} has SHA-256 {digest}, expected {ML_SHA256}; refusing to use it.")
 
-    print("Extracting files...")
-    with zipfile.ZipFile(io.BytesIO(response.content)) as z:
-        z.extractall("raw_data")
+    print("Extracting required CSV files...")
+    safe_extract_movielens(response.content, "raw_data")
 
     # 2. PROCESS RATINGS
     print("Processing Ratings Data...")
-    ratings_full, ratings_summary, titles = build_ratings(f"{ML_DIR}/ratings.csv", f"{ML_DIR}/movies.csv")
+    ratings_full, ratings_summary, titles, top_ids = build_ratings(
+        f"{ML_DIR}/ratings.csv", f"{ML_DIR}/movies.csv", f"{ML_DIR}/links.csv"
+    )
 
     # 3. PROCESS & ENRICH MOVIES
     print("Processing Movie Metadata...")
-    top_ids = (
-        ratings_summary.group_by("movieId").agg(pl.col("n").sum().alias("len"))
-        .sort(["len", "movieId"], descending=[True, False])
-        .head(TOP_N_MOVIES)
-        .select("movieId")
-    )
     movies_df = (
         clean_titles(pl.read_csv(f"{ML_DIR}/movies.csv"))
         .join(top_ids, on="movieId")
         .join(pl.read_csv(f"{ML_DIR}/links.csv", schema_overrides={"imdbId": pl.Int64, "tmdbId": pl.Int64}), on="movieId", how="left")
         .sort("movieId")
     )
-
-    # Reuse metadata from the previous build so reruns only call TMDB for
-    # new movies or ones that came back incomplete last time.
-    cache = {}
-    if os.path.exists("movies.parquet"):
-        prev = pl.read_parquet("movies.parquet")
-        if set(MOVIE_COLS) <= set(prev.columns):
-            cache = {r["movieId"]: r for r in prev.iter_rows(named=True) if is_complete(r)}
 
     rows, fetched, failed = [], 0, []
     for m in movies_df.iter_rows(named=True):
@@ -284,7 +417,7 @@ def main():
 
     # 4. SUPPLEMENT WITH NEWER RELEASES
     print("Fetching post-snapshot releases from TMDB...")
-    known_tmdb_ids = set(pl.read_csv(f"{ML_DIR}/links.csv", schema_overrides={"tmdbId": pl.Int64})["tmdbId"].drop_nulls())
+    known_tmdb_ids = set(titles["tmdbId"].drop_nulls())
     rows += fetch_supplement(known_tmdb_ids, cache)
 
     enriched = pl.DataFrame(rows, schema={
@@ -294,7 +427,7 @@ def main():
     })
 
     write_outputs(ratings_full, ratings_summary, titles)
-    enriched.write_parquet("movies.parquet", compression="zstd")
+    write_parquet_atomic(enriched, "movies.parquet", compression="zstd")
 
     print("✅ Parquet generation complete. Files ready for DuckDB.")
 

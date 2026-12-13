@@ -14,19 +14,35 @@ const DOM = {
     resetBtn: document.getElementById("reset-btn"),
     statusText: document.getElementById("loading-status"),
     loadingIndicator: document.getElementById("loading-indicator"),
-    trackUpdated: document.getElementById("track-updated")
+    trackUpdated: document.getElementById("track-updated"),
+    ledgerHeader: document.getElementById("ledger-header")
 };
 
-let state = {
-    isFirstMessage: true,
-    originalPremise: "",
-    chatHistory: [], // Memory for better conversational flow
-    transcript: [],  // Every message shown, so a reload can redraw them
-    ledger: null,    // The last ledger reply, likewise
-};
+function freshState() {
+    return {
+        isFirstMessage: true,
+        originalPremise: "",
+        chatHistory: [], // Alternating [user, assistant, ...] sent to the server
+        transcript: [],  // Every message shown, so a reload can redraw them
+        ledger: null,    // The last valid ledger reply
+    };
+}
+
+let state = freshState();
 
 // Bumped by Start over, so a reply still on its way to the old conversation is dropped
 let conversationId = 0;
+let ledgerSeq = 0;
+let chatAbort = null;
+let ledgerAbort = null;
+
+// Keep history within server caps (20 messages, 18k chars, 48 KB UTF-8 body)
+const MAX_HISTORY = 20;
+const MAX_USER_CHARS = 1500;
+const MAX_ASSISTANT_CHARS = 3500;
+const MAX_TOTAL_CHARS = 16500;
+const MAX_BODY_BYTES = 42000;
+const TEXT_ENCODER = new TextEncoder();
 
 // Saved for this tab only, so reloading (say, to fix a layout) keeps the conversation
 const SAVE_KEY = "elenchus-conversation";
@@ -53,17 +69,19 @@ function initializeEngine() {
 // ==========================================
 // 3. UI HELPERS
 // ==========================================
-function appendMessage(role, text) {
-    state.transcript.push({ role, text });
-    showMessage(role, text);
-}
-
-function showMessage(role, text) {
+function buildMessageEl(role, text) {
     const msgDiv = document.createElement("div");
     msgDiv.className = `message ${role === "user" ? "user-msg" : "ai-msg"}`;
     msgDiv.innerText = text;
-    DOM.chatBox.insertBefore(msgDiv, DOM.loadingIndicator); 
+    return msgDiv;
+}
+
+function appendMessage(role, text) {
+    state.transcript.push({ role, text });
+    const el = buildMessageEl(role, text);
+    DOM.chatBox.insertBefore(el, DOM.loadingIndicator);
     DOM.chatBox.scrollTop = DOM.chatBox.scrollHeight;
+    return el;
 }
 
 function toggleLoading(isLoading) {
@@ -74,18 +92,49 @@ function toggleLoading(isLoading) {
     else DOM.userInput.focus();
 }
 
-// Keep only the most recent messages; the server rejects longer histories
-const MAX_HISTORY = 20;
-function addToHistory(role, content) {
-    state.chatHistory.push({ role, content });
-    while (state.chatHistory.length > MAX_HISTORY) state.chatHistory.shift();
+function historyMetrics(history) {
+    let chars = 0;
+    for (const m of history) chars += m.content.length;
+    const bytes = TEXT_ENCODER.encode(JSON.stringify(history)).byteLength;
+    return { chars, bytes };
+}
+
+// Trim oldest [user, assistant] pairs so history[0] is always "user" and stays within server caps.
+function trimHistory(history) {
+    while (history.length > 0 && history[0].role !== "user") history.shift();
+    while (history.length > MAX_HISTORY) {
+        history.splice(0, history.length >= 2 ? 2 : 1);
+    }
+    while (history.length > 2) {
+        const { chars, bytes } = historyMetrics(history);
+        if (chars <= MAX_TOTAL_CHARS && bytes <= MAX_BODY_BYTES) break;
+        history.splice(0, 2);
+    }
+    while (history.length > 0 && history[0].role !== "user") history.shift();
+    return history;
+}
+
+function pushHistory(history, role, content) {
+    const cap = role === "user" ? MAX_USER_CHARS : MAX_ASSISTANT_CHARS;
+    const clipped = String(content).slice(0, cap);
+    const next = history.map(m => ({ role: m.role, content: m.content }));
+    next.push({ role, content: clipped });
+    return trimHistory(next);
+}
+
+function fetchWithTimeout(url, options, timeoutMs, controller) {
+    const timer = setTimeout(() => controller.abort(new DOMException("Timed out", "TimeoutError")), timeoutMs);
+    return fetch(url, { ...options, signal: controller.signal }).finally(() => clearTimeout(timer));
 }
 
 // ==========================================
 // 4. CORE ENGINE LOGIC (DECOUPLED)
 // ==========================================
 
-// TRACK 2: The Background Ledger
+function setLedgerHeader(text) {
+    if (DOM.ledgerHeader) DOM.ledgerHeader.textContent = text;
+}
+
 function setLedgerNote(text) {
     const note = document.createElement("em");
     note.style.color = "var(--text-muted)";
@@ -94,14 +143,15 @@ function setLedgerNote(text) {
 }
 
 function renderLedger(ledgerData) {
+    if (!ledgerData || typeof ledgerData !== "object") return;
     const fragment = document.createDocumentFragment();
 
     // Model output is rendered as text only, never as HTML
-    const fallacy = ledgerData.fallacy_detected;
-    if (fallacy && fallacy !== "null") {
+    const rawFallacy = ledgerData.fallacy_detected == null ? "" : String(ledgerData.fallacy_detected).trim();
+    if (rawFallacy && !/^(null|none|n\/a)$/i.test(rawFallacy)) {
         const warning = document.createElement("strong");
         warning.style.cssText = "color: var(--accent-red); display: block; margin-bottom: 10px;";
-        warning.textContent = `Possible fallacy: ${fallacy}`;
+        warning.textContent = `Possible fallacy: ${rawFallacy}`;
         fragment.appendChild(warning);
     }
 
@@ -116,6 +166,7 @@ function renderLedger(ledgerData) {
     // Render the user's logic state bullets
     const bullets = Array.isArray(ledgerData.state_bullets) ? ledgerData.state_bullets : [];
     bullets.forEach(point => {
+        if (typeof point !== "string" || !point.trim()) return;
         const line = document.createElement("div");
         line.textContent = `- ${point}`;
         fragment.appendChild(line);
@@ -126,27 +177,36 @@ function renderLedger(ledgerData) {
 
 async function updateLogicLedger() {
     const id = conversationId;
-    setLedgerNote("Updating logic state...");
+    const seq = ++ledgerSeq;
+    if (ledgerAbort) ledgerAbort.abort();
+    const controller = ledgerAbort = new AbortController();
+
+    setLedgerHeader("UPDATING LOGIC STATE…");
+    if (!state.ledger) setLedgerNote("Updating logic state...");
 
     try {
-        const response = await fetch(API_URL, {
+        const response = await fetchWithTimeout(API_URL, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ mode: "ledger", messages: state.chatHistory })
-        });
+        }, 20000, controller);
 
         if (!response.ok) throw new Error(`Ledger request failed with status: ${response.status}`);
 
         const data = await response.json();
+        if (typeof data?.response !== "string") throw new Error("Empty ledger response");
         const ledgerData = JSON.parse(data.response);
-        if (id !== conversationId) return;
+        if (id !== conversationId || seq !== ledgerSeq) return;
         renderLedger(ledgerData);
+        setLedgerHeader("UPDATES AS YOU CONVERSE");
         state.ledger = ledgerData;
         saveConversation();
     } catch (error) {
+        if (error && error.name === "AbortError") return;
         console.error("Ledger update failed:", error);
-        if (id !== conversationId) return;
-        setLedgerNote("[Ledger temporarily offline]");
+        if (id !== conversationId || seq !== ledgerSeq) return;
+        setLedgerHeader("LEDGER TEMPORARILY OFFLINE");
+        if (!state.ledger) setLedgerNote("[Ledger temporarily offline]");
     }
 }
 
@@ -156,38 +216,48 @@ async function handleSend() {
     if (!text) return;
     const id = conversationId;
 
-    appendMessage("user", text);
-    
-    // Let it remember the last 20 messages for excellent conversational flow
-    addToHistory("user", text);
-    
+    // Snapshot state so a failed request rolls back cleanly without poisoning chatHistory
+    const prevState = {
+        isFirstMessage: state.isFirstMessage,
+        originalPremise: state.originalPremise,
+        chatHistory: state.chatHistory.slice(),
+        transcriptLen: state.transcript.length,
+    };
+
+    const nextPremise = state.isFirstMessage ? text.slice(0, 1000) : state.originalPremise;
+    const nextHistory = pushHistory(state.chatHistory, "user", text);
+
+    const userBubble = appendMessage("user", text);
     DOM.userInput.value = "";
     toggleLoading(true);
 
-    if (state.isFirstMessage) {
-        state.originalPremise = text; 
-        state.isFirstMessage = false;
-    }
+    if (chatAbort) chatAbort.abort();
+    const controller = chatAbort = new AbortController();
 
     try {
-        const response = await fetch(API_URL, {
+        const response = await fetchWithTimeout(API_URL, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 mode: "chat",
-                premise: state.originalPremise,
-                messages: state.chatHistory
+                premise: nextPremise,
+                messages: nextHistory
             })
-        });
+        }, 25000, controller);
 
         if (response.status === 429) throw new Error("Too many messages for now. Wait a few minutes and try again.");
         if (!response.ok) throw new Error(`API Route failed with status: ${response.status}`);
 
         const data = await response.json();
-        let finalResponse = data.response.trim();
+        if (typeof data?.response !== "string" || !data.response.trim()) {
+            throw new Error("The tutor sent an empty reply. Please try again.");
+        }
+        const finalResponse = data.response.trim();
         if (id !== conversationId) return;
 
-        addToHistory("assistant", finalResponse);
+        state.originalPremise = nextPremise;
+        state.isFirstMessage = false;
+        state.chatHistory = pushHistory(nextHistory, "assistant", finalResponse);
         appendMessage("ai", finalResponse);
         saveConversation();
 
@@ -202,7 +272,20 @@ async function handleSend() {
 
     } catch (error) {
         if (id !== conversationId) return;
-        appendMessage("ai", `SYSTEM ERROR: ${error.message}`);
+        // Roll back user turn so history stays alternating and input isn't lost
+        state.isFirstMessage = prevState.isFirstMessage;
+        state.originalPremise = prevState.originalPremise;
+        state.chatHistory = prevState.chatHistory;
+        state.transcript.length = prevState.transcriptLen;
+        if (userBubble && userBubble.isConnected) userBubble.remove();
+        DOM.userInput.value = text;
+
+        const msg = error && error.name === "TimeoutError"
+            ? "The tutor took too long to respond. Your message is still in the box — try sending again."
+            : (error && error.message) || "Something went wrong. Please try again.";
+        const errDiv = buildMessageEl("ai", `SYSTEM ERROR: ${msg}`);
+        DOM.chatBox.insertBefore(errDiv, DOM.loadingIndicator);
+        DOM.chatBox.scrollTop = DOM.chatBox.scrollHeight;
         console.error(error);
     } finally {
         if (id === conversationId) toggleLoading(false);
@@ -214,13 +297,13 @@ async function handleSend() {
 // ==========================================
 DOM.resetBtn.addEventListener("click", () => {
     conversationId++;
+    ledgerSeq++;
+    if (chatAbort) { chatAbort.abort(); chatAbort = null; }
+    if (ledgerAbort) { ledgerAbort.abort(); ledgerAbort = null; }
     toggleLoading(false);
-    state.isFirstMessage = true;
-    state.originalPremise = "";
-    state.chatHistory = []; 
-    state.transcript = [];
-    state.ledger = null;
+    state = freshState();
     clearConversation();
+    setLedgerHeader("UPDATES AS YOU CONVERSE");
     DOM.trackUpdated.textContent = "Your argument will appear here.";
     DOM.userInput.placeholder = "State an idea or ask a question…";
 
@@ -229,22 +312,70 @@ DOM.resetBtn.addEventListener("click", () => {
     });
 });
 
-function restoreConversation() {
-    let saved;
-    try { saved = JSON.parse(sessionStorage.getItem(SAVE_KEY)); } catch (e) { return; }
-    if (!saved || !Array.isArray(saved.transcript) || !saved.transcript.length) return;
-
-    state = { ...state, ...saved };
-    state.transcript.forEach(m => showMessage(m.role, m.text));
-    if (state.ledger) {
-        try { renderLedger(state.ledger); } catch (e) { console.error("Saved ledger unreadable:", e); }
+function normalizeRestoredHistory(raw) {
+    if (!Array.isArray(raw)) return [];
+    const clean = [];
+    for (const m of raw) {
+        if (!m || (m.role !== "user" && m.role !== "assistant") || typeof m.content !== "string") continue;
+        const text = m.content.trim();
+        if (!text) continue;
+        const expected = clean.length % 2 === 0 ? "user" : "assistant";
+        if (m.role !== expected) continue;
+        const cap = expected === "user" ? MAX_USER_CHARS : MAX_ASSISTANT_CHARS;
+        clean.push({ role: expected, content: text.slice(0, cap) });
     }
-    DOM.userInput.placeholder = "Ask a follow-up…";
+    // Completed turns only: drop a dangling trailing user turn
+    if (clean.length % 2 === 1) clean.pop();
+    return trimHistory(clean);
+}
+
+function restoreConversation() {
+    try {
+        const raw = sessionStorage.getItem(SAVE_KEY);
+        if (!raw) return;
+        const saved = JSON.parse(raw);
+        if (!saved || typeof saved !== "object" || !Array.isArray(saved.transcript) || !saved.transcript.length) return;
+
+        const cleanTranscript = saved.transcript
+            .filter(m => m && (m.role === "user" || m.role === "ai") && typeof m.text === "string" && m.text.length > 0)
+            .slice(-100)
+            .map(m => ({ role: m.role, text: m.text }));
+        if (!cleanTranscript.length) return;
+
+        const cleanHistory = normalizeRestoredHistory(saved.chatHistory);
+        const cleanPremise = typeof saved.originalPremise === "string" ? saved.originalPremise.slice(0, 1000) : "";
+
+        state = {
+            isFirstMessage: cleanHistory.length === 0 ? true : Boolean(saved.isFirstMessage),
+            originalPremise: cleanPremise || (cleanHistory[0] ? cleanHistory[0].content.slice(0, 1000) : ""),
+            chatHistory: cleanHistory,
+            transcript: cleanTranscript,
+            ledger: saved.ledger && typeof saved.ledger === "object" && !Array.isArray(saved.ledger) ? saved.ledger : null,
+        };
+
+        // Batch restored bubbles in a DocumentFragment to avoid N forced reflows
+        const frag = document.createDocumentFragment();
+        state.transcript.forEach(m => frag.appendChild(buildMessageEl(m.role, m.text)));
+        DOM.chatBox.insertBefore(frag, DOM.loadingIndicator);
+        DOM.chatBox.scrollTop = DOM.chatBox.scrollHeight;
+
+        if (state.ledger) {
+            try { renderLedger(state.ledger); } catch (e) { console.error("Saved ledger unreadable:", e); }
+        }
+        DOM.userInput.placeholder = "Ask a follow-up…";
+    } catch (e) {
+        console.error("Saved conversation corrupt; clearing:", e);
+        state = freshState();
+        clearConversation();
+    }
 }
 
 DOM.sendBtn.addEventListener("click", handleSend);
-DOM.userInput.addEventListener("keypress", (e) => { 
-    if (e.key === "Enter" && !DOM.sendBtn.disabled) handleSend(); 
+DOM.userInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.isComposing && !e.shiftKey && !DOM.sendBtn.disabled) {
+        e.preventDefault();
+        handleSend();
+    }
 });
 
 initializeEngine();

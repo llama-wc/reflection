@@ -160,8 +160,8 @@ a:hover { color: var(--accent-color); }
 }
 .note-body blockquote.margin-note p { margin: 0 0 0.5rem; }
 .note-body blockquote.margin-note p:last-child { margin-bottom: 0; }
-@media (min-width: 1360px) {   /* room beside the 44rem column */
-    .note-body blockquote.margin-note { float: right; clear: right; width: 15rem; margin: 0 -18.5rem 1rem 1.5rem; }
+@media (min-width: 85rem) {   /* room beside the 44rem column even at large root font sizes */
+    .note-body blockquote.margin-note { float: right; clear: right; width: min(15rem, calc((100vw - 44rem) / 2 - 3rem)); margin: 0 calc(-1 * min(18.5rem, (100vw - 44rem) / 2 - 1rem)) 1rem 1.5rem; }
 }
 
 .note-nav {

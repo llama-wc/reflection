@@ -49,7 +49,7 @@
     function plainUrl() {
         try {
             const url = new URL(decodeURI(location.hash.slice(1)) || '/', location.origin);
-            if (url.origin === location.origin) return url.pathname;
+            if (url.origin === location.origin && !url.pathname.startsWith('/garden')) return url.pathname;
         } catch (e) { /* a malformed address: go home */ }
         return '/';
     }
@@ -83,7 +83,10 @@
         save(MOTION_KEY, next);
         showMotion();
         if (next === 'off') {
-            if (inFrame) window.top.location.href = location.pathname;   // Home's button, inside the garden
+            if (inFrame) {
+                try { window.top.location.href = location.pathname; }
+                catch (e) { location.href = location.pathname; }
+            }
             else if (inGarden()) location.href = plainUrl();
             return;
         }
@@ -134,7 +137,7 @@
         #site-bar {
             position: fixed; left: 0; right: 0; bottom: 0; height: 52px; box-sizing: border-box; z-index: 10;
             display: flex; align-items: center; justify-content: flex-end; gap: 10px; padding: 0 20px;
-            background: var(--bar-bg); border-top: 1px solid var(--bar-line); backdrop-filter: blur(6px);
+            background: var(--bar-bg); border-top: 1px solid var(--bar-line);
         }
         #site-bar button {
             width: 34px; height: 31px; padding: 0; margin: 0; background: none; cursor: pointer;
@@ -182,7 +185,13 @@
         else if (systemLight.addListener) systemLight.addListener(follow);
     }
 
+    let themeSwitchTimer = null;
     function toggle() {
+        if (!reduceMotion) {
+            document.documentElement.classList.add('theme-switching');
+            clearTimeout(themeSwitchTimer);
+            themeSwitchTimer = setTimeout(() => document.documentElement.classList.remove('theme-switching'), 320);
+        }
         const next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
         apply(next);
         save(KEY, next);
@@ -211,4 +220,43 @@
         if (e.target.closest('#theme-toggle, .site-theme-toggle')) toggle();
         if (e.target.closest('.motion-toggle')) toggleMotion();
     });
+
+    // ---------- folded per-page boot helpers (keeps CSP script-src 'self') ----------
+    // Home: play the heading slide-in only on the first page of a visit.
+    if (pagePath() === '/') {
+        try {
+            if (sessionStorage.getItem('intro-seen')) document.documentElement.dataset.intro = 'seen';
+            else window.addEventListener('animationend', (e) => {
+                if (e.animationName === 'slideIn') {
+                    try { sessionStorage.setItem('intro-seen', '1'); } catch (err) {}
+                }
+            });
+        } catch (e) { /* storage blocked: slide plays each time */ }
+    }
+
+    // Garden: if garden scripts fail to load or throw before starting, drop out to the plain page.
+    // garden.js removes body.booting once the first page is showing.
+    if (inGarden()) {
+        const starting = () => !document.body || document.body.classList.contains('booting');
+        let gone = false;
+        const giveUp = () => {
+            if (gone || !starting() || !window.gardenFallback) return;
+            gone = true;
+            window.gardenFallback();
+        };
+        window.addEventListener('error', (e) => {
+            if (e instanceof ErrorEvent || (e.target && e.target.tagName === 'SCRIPT')) giveUp();
+        }, true);
+        window.addEventListener('unhandledrejection', giveUp);
+        setTimeout(giveUp, 10000);
+    }
+
+    // Declarative script-load fallback (e.g. Movie Dashboard module load failure).
+    window.addEventListener('error', (e) => {
+        const t = e.target;
+        if (t && t.tagName === 'SCRIPT' && t.dataset && t.dataset.onerrorTarget) {
+            const el = document.getElementById(t.dataset.onerrorTarget);
+            if (el) el.innerText = t.dataset.onerrorText || 'Could not load script. Please reload the page.';
+        }
+    }, true);
 })();

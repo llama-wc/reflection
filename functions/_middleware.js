@@ -9,7 +9,12 @@ const HIDDEN = [
 
 export async function onRequest(context) {
     const url = new URL(context.request.url);
-    const path = decodeURIComponent(url.pathname);
+    let path;
+    try {
+        path = decodeURIComponent(url.pathname).replace(/\/+/g, "/");
+    } catch {
+        return new Response("Bad request", { status: 400, headers: { "Content-Type": "text/plain; charset=utf-8" } });
+    }
     if (HIDDEN.some(p => path === p || path.startsWith(p + "/"))) {
         const page = await context.env.ASSETS.fetch(new URL("/404.html", url));
         return new Response(page.body, { status: 404, headers: { "Content-Type": "text/html; charset=utf-8" } });

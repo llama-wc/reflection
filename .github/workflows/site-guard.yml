@@ -15,7 +15,7 @@ jobs:
   guard:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Every tracked file is on the allow-list
         run: |
@@ -28,7 +28,7 @@ jobs:
 
       - name: No secrets in tracked files
         run: |
-          pattern='-----BEGIN [A-Z ]*PRIVATE KEY-----|sk-ant-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{32,}|gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}'
+          pattern='-----BEGIN [A-Z ]*PRIVATE KEY-----|sk-ant-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{32,}|gsk_[A-Za-z0-9]{40,}|gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|(GROQ_API_KEY|TMDB_API_KEY|TURNSTILE_SECRET|IP_SALT)[[:space:]]*[:=][[:space:]]*["'\''][A-Za-z0-9_./+-]{16,}["'\'']|^[[:space:]]*(export[[:space:]]+)?(GROQ_API_KEY|TMDB_API_KEY|TURNSTILE_SECRET|IP_SALT)[[:space:]]*[:=][[:space:]]*[A-Za-z0-9_./+-]{20,}[[:space:]]*$'
           if git grep -IlE -e "$pattern"; then
             echo "::error::The files above look like they hold a secret."
             exit 1

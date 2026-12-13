@@ -122,15 +122,44 @@
     const state = { metric: 'spp', dark: 'lo', time: 'log', life: 'all', hover: -1, flash: -1, compare: [] };
     let T = d3.zoomIdentity;
     let W = 0, H = 0, dpr = 1, X0 = 0, X1 = 0, PT = 30, PB = 46, plotH = 0, base = 1, kMax = 1;
-    let colors = {}, theme = 'dark', nodeColor = [], nodeRgb = [];
+    let colors = {}, theme = 'dark', nodeColor = [], nodeRgb = [], nodeRgbStr = [];
     let segs = [], terms = [], segOf = new Map();
     let ties = { path: new Set(), joins: [], mrca: -1, edges: [], y: new Map(), points: [], labelYs: [], marks: [], boxes: [] };
     let D, N, ROOT_AGE, kids, leaves, y0, y1, ymid, group, display, repName, anchorsBy, searchIndex, thinLeaf, baseLeaf;
+    const ottToNode = new Map();   // OTT id -> first named node index in the tree
+    const bySci = new Map();       // scientific name -> searchIndex entries
     let groupNodes = new Map();   // the node where each group begins -> its name, as written on the chart
     let nodeId, deepAnchors;   // each node's id in Open Tree's tree (for loading what's inside it)
     let N0 = 0, SHARDS = 64, EXTINCT_NAMES = [], META = {};   // nodes in the built data; files its inner dates are split into
     let FORMS = new Map();   // species -> the extinct forms below it the build dates (the Neanderthal), each drawn as a tip of its own
     let PARATAXA = new Set();   // trace-fossil and egg families: named for what was found, not lineages, so never drawn
+    let stageRect = null, lastFrame = null;
+
+    function registerOtt(v) {
+        if (D && D.ott[v] && D.name[v] && !ottToNode.has(D.ott[v])) ottToNode.set(D.ott[v], v);
+    }
+
+    function fetchWithTimeout(url, opts = {}, ms = 12000) {
+        const ac = new AbortController();
+        const timer = setTimeout(() => ac.abort(), ms);
+        return fetch(url, { ...opts, signal: ac.signal }).finally(() => clearTimeout(timer));
+    }
+
+    function safePhyloPicLink(u) {
+        if (typeof u !== 'string' || !u) return '';
+        try {
+            const p = new URL(u);
+            return p.protocol === 'https:' && (p.hostname === 'www.phylopic.org' || p.hostname === 'phylopic.org') ? p.href : '';
+        } catch (e) { return ''; }
+    }
+
+    function safePhyloPicAsset(u) {
+        if (typeof u !== 'string' || !u) return '';
+        try {
+            const p = new URL(u);
+            return p.protocol === 'https:' && (p.hostname === 'images.phylopic.org' || p.hostname === 'www.phylopic.org' || p.hostname === 'api.phylopic.org') ? p.href : '';
+        } catch (e) { return ''; }
+    }
 
     // ---------- data ----------
 
@@ -138,7 +167,7 @@
     // from an earlier build: tree.json this script's own (app.js?v=…), the rest the build date
     const RELEASE = (document.currentScript && new URL(document.currentScript.src).searchParams.get('v')) || '';
     const fresh = path => `${path}?v=${encodeURIComponent(META.built || RELEASE)}`;
-    fetch(`data/tree.json?v=${RELEASE}`)
+    fetchWithTimeout(`data/tree.json?v=${RELEASE}`, {}, 30000)
         .then(r => { if (!r.ok) throw new Error(r.status); return r.json(); })
         .then(start)
         .catch(err => { $('#loading').textContent = 'Couldn’t load the tree data.'; console.error(err); });
@@ -148,6 +177,8 @@
         N = D.name.length;
         // Open Tree's placeholder names for unnamed clades (h2007-2...) read as noise
         D.name = D.name.map(n => /^[a-z]\d{4}-\d+$/i.test(n) ? '' : n);
+        ottToNode.clear();
+        for (let i = 0; i < N; i++) registerOtt(i);
         // Deeper tiers add nodes after load, so every column must be able to grow
         for (const k of ['sppEst', 'other', 'placed']) D[k] = (D[k] || '').split('');
         D.first = D.first || new Array(N).fill(null); D.last = D.last || new Array(N).fill(null);
@@ -234,8 +265,7 @@
             .observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
         if (/^#compare=/.test(location.hash)) readHash();
         else compareChanged();
-        setTimeout(loadNames, 1500);
-        if (document.fonts) document.fonts.load('700 18px Caveat').then(() => schedule(), () => {});   // the handwriting   // the search's everyday names, and the species' labels
+        if (document.fonts) document.fonts.load('700 18px Caveat').then(() => schedule('top'), () => {});   // the handwriting
         $('#loading').hidden = true;
     }
 
@@ -277,6 +307,37 @@
         for (let i = 0; i < N0; i++) if (baseLeaf[i] && y1[i] > y0[i]) spans.push(y1[i] - y0[i]);
         spans.sort((a, b) => a - b);
         thinLeaf = spans[Math.floor(spans.length * 0.02)];
+    }
+
+    // Incremental layout for a newly grafted subtree rooted at p (which sits inside p's existing
+    // [y0[p], y1[p]] interval so nothing outside p changes size)
+    function layoutSubtree(p) {
+        const showFossils = state.life === 'all';
+        const weight = c => Math.pow(Math.max(1, D.tips[c] || 1), SPACE_EXP) * (extinct(c) ? (showFossils ? 0.5 : 0) : 1);
+        const order = [p];
+        for (let idx = 0; idx < order.length; idx++) {
+            const v = order[idx], k = kids[v];
+            if (!k.length) continue;
+            let total = 0;
+            for (const c of k) total += weight(c);
+            let y = y0[v];
+            const span = y1[v] - y0[v];
+            for (const c of k) {
+                y0[c] = y;
+                y += total ? span * weight(c) / total : 0;
+                y1[c] = y;
+                order.push(c);
+            }
+        }
+        for (let idx = order.length - 1; idx >= 0; idx--) {
+            const i = order[idx], k = kids[i].filter(c => y1[c] > y0[c]);
+            ymid[i] = k.length ? (ymid[k[0]] + ymid[k[k.length - 1]]) / 2 : (y0[i] + y1[i]) / 2;
+        }
+        for (let a = D.parent[p]; a >= 0; a = a ? D.parent[a] : -1) {
+            const k = kids[a].filter(c => y1[c] > y0[c]);
+            ymid[a] = k.length ? (ymid[k[0]] + ymid[k[k.length - 1]]) / 2 : (y0[a] + y1[a]) / 2;
+            if (!a) break;
+        }
     }
 
     // Largest first in the middle, then alternately above and below it
@@ -371,28 +432,51 @@
         colors = {};
         for (const g of Object.keys(GROUPS)) colors[g] = css.getPropertyValue(`--g-${g}`).trim();
         for (const k of ['bg', 'stage', 'text', 'text-2', 'muted', 'grid', 'era', 'halo', 'accent', 'ink']) colors[k] = css.getPropertyValue(`--${k}`).trim();
-        for (const k of ['haze', 'speck', 'ghost']) colors[k] = css.getPropertyValue(`--${k}`).trim().split(/\s*,\s*/).map(Number);
+        for (const k of ['ghost']) colors[k] = css.getPropertyValue(`--${k}`).trim().split(/\s*,\s*/).map(Number);
+        tipKey = '';
         colorNodes();
     }
 
     // Each lineage's colour: its group's, drifting in hue (and a touch in lightness) across
     // the group's subgroups, so neighbouring lineages are kin but not identical
     // (and the same as rgb numbers, to tint the missing links around it)
-    function colorNodes() {
+    let groupLch = {};
+    function colorNodes(startNode = -1) {
         if (!D) return;
-        const lch = {};
-        for (const g of Object.keys(GROUPS)) lch[g] = hexToOklch(colors[g]);
-        const root = new Int32Array(N);   // the top of each node's run of one group
-        nodeColor = new Array(N); nodeRgb = new Array(N);
-        for (let i = 0; i < N; i++) {
-            const p = i ? D.parent[i] : -1;
-            root[i] = p >= 0 && group[p] === group[i] ? root[p] : i;
-            const g = group[i], r = root[i];
+        if (startNode < 0 || !groupLch.other) {
+            groupLch = {};
+            for (const g of Object.keys(GROUPS)) groupLch[g] = hexToOklch(colors[g]);
+        }
+        if (startNode < 0) {
+            const root = new Int32Array(N);   // the top of each node's run of one group
+            nodeColor = new Array(N); nodeRgb = new Array(N); nodeRgbStr = new Array(N);
+            for (let i = 0; i < N; i++) {
+                const p = i ? D.parent[i] : -1;
+                root[i] = p >= 0 && group[p] === group[i] ? root[p] : i;
+                const g = group[i], r = root[i];
+                const t = g === 'other' ? 0 : (ymid[i] - y0[r]) / Math.max(1e-12, y1[r] - y0[r]) - 0.5;
+                const [L, C, h] = groupLch[g];
+                const rgb = oklchToRgb(L + t * 0.03, C * (1 - Math.abs(t) * 0.12), h + t * HUE_DRIFT);
+                nodeRgb[i] = rgb;
+                nodeRgbStr[i] = `${rgb[0]},${rgb[1]},${rgb[2]}`;
+                nodeColor[i] = `rgb(${nodeRgbStr[i]})`;
+            }
+            return;
+        }
+        while (nodeColor.length < N) { nodeColor.push(''); nodeRgb.push(null); nodeRgbStr.push(''); }
+        let runRoot = startNode;
+        while (runRoot > 0 && group[D.parent[runRoot]] === group[runRoot]) runRoot = D.parent[runRoot];
+        const stack = [[startNode, runRoot]];
+        while (stack.length) {
+            const [i, r] = stack.pop();
+            const g = group[i];
             const t = g === 'other' ? 0 : (ymid[i] - y0[r]) / Math.max(1e-12, y1[r] - y0[r]) - 0.5;
-            const [L, C, h] = lch[g];
+            const [L, C, h] = groupLch[g];
             const rgb = oklchToRgb(L + t * 0.03, C * (1 - Math.abs(t) * 0.12), h + t * HUE_DRIFT);
             nodeRgb[i] = rgb;
-            nodeColor[i] = `rgb(${rgb})`;
+            nodeRgbStr[i] = `${rgb[0]},${rgb[1]},${rgb[2]}`;
+            nodeColor[i] = `rgb(${nodeRgbStr[i]})`;
+            for (const c of kids[i]) stack.push([c, group[c] === g ? r : c]);
         }
     }
     // A colour for the missing links around a lineage: grey, leaning toward the lineage's own
@@ -409,6 +493,9 @@
         // once the page is shown
         if (!colors.bg) { readColors(); buildLegend(); }
         const r = stage.getBoundingClientRect();
+        stageRect = null;
+        tipKey = '';
+        if (!r.width || !r.height) return;
         if (r.width === W && r.height === H) return;   // (re-applying the zoom would stop a zoom in flight)
         const narrow = r.width < 700;
         // The layout position at the middle of the view, to keep there at the new size
@@ -555,10 +642,14 @@
     // ...and as a tapered ribbon, for the ink: it leaves the trunk wide and settles to its
     // own weight, like a dendrite
     const NIB = Math.PI / 4;   // the pen's slant: strokes across it are full, along it thin
+    const RIB_N = 10;
+    const ribLX = new Float64Array(RIB_N + 2), ribLY = new Float64Array(RIB_N + 2);
+    const ribRX = new Float64Array(RIB_N + 2), ribRY = new Float64Array(RIB_N + 2);
+    const LEVEL_NIB = 0.55 + 0.45 * Math.abs(Math.sin(NIB));
     function ribbon(c, s, grow, nib) {
-        const n = 10, L = s.L, x0 = s.xp, ya = s.yp, yb = s.yc;
+        const n = RIB_N, L = s.L, x0 = s.xp, ya = s.yp, yb = s.yc;
         const w0 = Math.max(s.w, Math.min(s.wp * 0.85, s.w * 2.2)) + grow, w1 = s.w + grow;
-        const left = [], right = [];
+        let lenPts = n + 1;
         for (let k = 0; k <= n; k++) {
             const t = k / n, mt = 1 - t;
             const x = x0 + L * (1.5 * mt * mt * t + 1.5 * mt * t * t + t * t * t);
@@ -566,17 +657,19 @@
             const dx = 1.5 * L * (mt * mt + t * t), dy = 6 * mt * t * (yb - ya);
             const len = Math.hypot(dx, dy) || 1;
             const hw = (w0 + (w1 - w0) * t * t * (3 - 2 * t)) / 2 * (nib ? 0.55 + 0.45 * Math.abs(Math.sin(Math.atan2(dy, dx) - NIB)) : 1);
-            left.push([x - dy / len * hw, y + dx / len * hw]);
-            right.push([x + dy / len * hw, y - dx / len * hw]);
+            const ox = dy / len * hw, oy = dx / len * hw;
+            ribLX[k] = x - ox; ribLY[k] = y + oy;
+            ribRX[k] = x + ox; ribRY[k] = y - oy;
         }
         if (s.xe > x0 + L) {   // the level run, at the nib's width for a level stroke
-            const hw = w1 / 2 * (nib ? 0.55 + 0.45 * Math.abs(Math.sin(NIB)) : 1);
-            left.push([s.xe, yb + hw]);
-            right.push([s.xe, yb - hw]);
+            const hw = w1 / 2 * (nib ? LEVEL_NIB : 1);
+            ribLX[lenPts] = s.xe; ribLY[lenPts] = yb + hw;
+            ribRX[lenPts] = s.xe; ribRY[lenPts] = yb - hw;
+            lenPts++;
         }
-        c.moveTo(left[0][0], left[0][1]);
-        for (let k = 1; k < left.length; k++) c.lineTo(left[k][0], left[k][1]);
-        for (let k = right.length - 1; k >= 0; k--) c.lineTo(right[k][0], right[k][1]);
+        c.moveTo(ribLX[0], ribLY[0]);
+        for (let k = 1; k < lenPts; k++) c.lineTo(ribLX[k], ribLY[k]);
+        for (let k = lenPts - 1; k >= 0; k--) c.lineTo(ribRX[k], ribRY[k]);
         c.closePath();
     }
 
@@ -589,11 +682,15 @@
     function draw() {
         if (!D || !W) return;
         const goal = timeGoal();
+        const now = performance.now();
+        const dt = lastFrame == null ? 16.67 : Math.min(100, Math.max(0, now - lastFrame));
         if (Math.abs(Math.log(tMax / goal)) > 0.003 && !reduceMotion) {
-            tMax = Math.exp(Math.log(tMax) + (Math.log(goal) - Math.log(tMax)) * 0.16);
+            lastFrame = now;
+            const k = 1 - Math.pow(1 - 0.16, dt / 16.67);
+            tMax = Math.exp(Math.log(tMax) + (Math.log(goal) - Math.log(tMax)) * k);
             markMoving();
             schedule();
-        } else tMax = goal;
+        } else { tMax = goal; lastFrame = null; }
         collect();
         clear(gctx);   // (the page and its grain show through)
         drawTime(gctx);
@@ -609,7 +706,7 @@
         if (tMax < ROOT_AGE * 0.98) {
             const g = octx.createLinearGradient(0, 0, X0 + 36, 0);
             g.addColorStop(0, colors.stage);
-            g.addColorStop(1, colors.stage + '00');
+            g.addColorStop(1, `rgba(${hexRgb(colors.stage).join(',')},0)`);
             octx.fillStyle = g;
             octx.fillRect(0, PT - 6, X0 + 36, plotH + 10);
         }
@@ -687,6 +784,7 @@
     const crownOf = i => kids[i].length ? D.age[i] : i < N0 && D.crown[i] > 0 ? D.crown[i] : 0;
     // mid: how much ink the middle of the stroke keeps (a long run to today thins out)
     function inkFill(c, rgb, x0, x1, a, mid = 0.75) {
+        if (moving || x1 - x0 < 40) return `rgba(${rgb},${a * (mid * 0.5 + 0.5)})`;
         const g = c.createLinearGradient(x0, 0, Math.max(x0 + 1, x1), 0);
         g.addColorStop(0, `rgba(${rgb},${a})`); g.addColorStop(0.2, `rgba(${rgb},${a * mid * 0.96})`);
         g.addColorStop(0.8, `rgba(${rgb},${a * mid})`); g.addColorStop(1, `rgba(${rgb},${a * 0.95})`);
@@ -699,7 +797,7 @@
         plotClip(ictx);
         ictx.globalCompositeOperation = theme === 'light' ? 'multiply' : 'source-over';
         const otherRgb = hexRgb(colors.other).join(',');
-        const rgbOf = (i, quiet) => quiet ? otherRgb : nodeRgb[i].join(',');
+        const rgbOf = (i, quiet) => quiet ? otherRgb : nodeRgbStr[i];
         const far = s => s.yp < PT - 60 || s.yp > PT + plotH + 60;
         // Washes: closed groups, from their crown to today, across their share of the height
         for (const s of terms) {
@@ -812,6 +910,11 @@
     // pulled toward the present. Where they sit is illustrative; how many is not.
     // Grown once per lineage, in time and in units of its height, so they zoom with it.
     const veinCache = new Map();
+    const VEIN_CACHE_MAX = 2000;
+    function dropVeins(i) {
+        veinCache.delete(`${i}:lo`);
+        veinCache.delete(`${i}:hi`);
+    }
     function veinsOf(i) {
         const key = `${i}:${state.dark}`;
         if (veinCache.has(key)) return veinCache.get(key);
@@ -845,6 +948,7 @@
             const n = Math.round(Math.min(60, dk * f * 5));
             for (let k = 0; k < n; k++) grow(begun * (0.02 + 0.55 * Math.pow(r(), 1.3)), 0, 0, 1.8, 0);
         }
+        if (veinCache.size >= VEIN_CACHE_MAX) veinCache.delete(veinCache.keys().next().value);
         veinCache.set(key, veins);
         return veins;
     }
@@ -1185,6 +1289,19 @@
         return portraits.get(i);
     }
 
+    const SIL_PREFIX = 'dendrogram:silhouette:';
+    const SIL_CACHE_MAX = 100;
+    function trimSilhouetteCache() {
+        try {
+            const keys = [];
+            for (let k = 0; k < localStorage.length; k++) {
+                const name = localStorage.key(k);
+                if (name && name.startsWith(SIL_PREFIX)) keys.push(name);
+            }
+            while (keys.length >= SIL_CACHE_MAX) localStorage.removeItem(keys.shift());
+        } catch (e) {}
+    }
+
     // One request: PhyloPic resolves the first of the group's Open Tree ids it knows, most
     // specific first, to that taxon's chosen silhouette
     async function fetchPortrait(i) {
@@ -1196,10 +1313,11 @@
         try {
             if (!ids.length) throw new Error('no Open Tree id');
             // Remembered from an earlier visit: straight to the image (this browser only)
-            const key = `dendrogram:silhouette:${ids[0]}`;
+            const key = `${SIL_PREFIX}${ids[0]}`;
             let kept = null;
             try { kept = JSON.parse(localStorage.getItem(key) || 'null'); } catch (e) { kept = null; }
-            if (kept) {
+            if (kept && safePhyloPicAsset(kept.href) && kept.credit && typeof kept.credit === 'object'
+                && (!kept.credit.link || safePhyloPicLink(kept.credit.link))) {
                 const img = await loadImage(kept.href).catch(() => null);
                 if (img) {
                     p.img = img; p.credit = kept.credit; p.drawn = {}; p.card = {}; p.state = 'ready';
@@ -1207,27 +1325,29 @@
                     return;
                 }
             }
-            const r = await inTime(fetch(`https://api.phylopic.org/resolve/opentreeoflife.org/taxonomy?objectIDs=${ids.join(',')}&embed_primaryImage=true`));
+            const r = await fetchWithTimeout(`https://api.phylopic.org/resolve/opentreeoflife.org/taxonomy?objectIDs=${ids.join(',')}&embed_primaryImage=true`, {}, 10000);
             if (!r.ok) throw new Error(r.status);
             const node = await r.json(), im = node._embedded && node._embedded.primaryImage;
-            if (!im) throw new Error('no silhouette');
-            const files = (im._links.rasterFiles || []).slice().sort((a, b) => parseInt(a.sizes.split('x')[1]) - parseInt(b.sizes.split('x')[1]));
+            if (!im || !im._links) throw new Error('no silhouette');
+            const sizeH = f => { const parts = f && typeof f.sizes === 'string' ? f.sizes.split('x') : []; return parseInt(parts[1], 10) || 0; };
+            const files = (im._links.rasterFiles || []).filter(f => f && f.href).slice().sort((a, b) => sizeH(a) - sizeH(b));
             // Smallest first that's big enough; some CDN copies lack CORS headers (T. rex's large
             // PNGs, in Chrome), so fall through the sizes, then the vector and the source file,
             // which are cached apart, then whatever smaller sizes are left
-            const tall = files.filter(f => parseInt(f.sizes.split('x')[1]) >= 256);
-            const hrefs = [...new Set([...tall, ...[im._links.vectorFile, im._links.sourceFile].filter(Boolean), ...files.slice().reverse()].map(f => f.href))];
+            const tall = files.filter(f => sizeH(f) >= 256);
+            const hrefs = [...new Set([...tall, ...[im._links.vectorFile, im._links.sourceFile].filter(Boolean), ...files.slice().reverse()].map(f => safePhyloPicAsset(f && f.href)).filter(Boolean))];
             let img = null, href = '';
             for (const h of hrefs) if ((img = await loadImage(h).catch(() => null))) { href = h; break; }
             if (!img) throw new Error('silhouette blocked');
             const of = (im._links.specificNode && im._links.specificNode.title) || '';
             const licence = (im._links.license && im._links.license.href) || '';
+            const selfPath = im._links.self && typeof im._links.self.href === 'string' ? im._links.self.href.replace(/\?.*/, '') : '';
+            const link = selfPath ? safePhyloPicLink(`https://www.phylopic.org${selfPath}`) : '';
             p.img = img;
-            p.credit = { of, by: PUBLIC.test(licence) ? '' : (im.attribution || ''), licence,
-                         link: `https://www.phylopic.org${im._links.self.href.replace(/\?.*/, '')}` };
+            p.credit = { of, by: PUBLIC.test(licence) ? '' : (im.attribution || ''), licence, link };
             p.drawn = {}; p.card = {};
             p.state = 'ready';
-            try { localStorage.setItem(key, JSON.stringify({ href, credit: p.credit })); } catch (e) { /* (private window: fine) */ }
+            try { trimSilhouetteCache(); localStorage.setItem(key, JSON.stringify({ href, credit: p.credit })); } catch (e) { /* (private window: fine) */ }
         } catch (e) {
             p.state = 'none';
             // A stalled request, or an image the CDN refused, may pass: one more try, a little
@@ -1242,12 +1362,23 @@
 
     // Anything from PhyloPic gives up after a while, so a stalled request can't leave a
     // portrait loading for ever
-    const inTime = (promise, ms = 10000) => Promise.race([promise, new Promise((_, no) => setTimeout(() => no(new Error('timed out')), ms))]);
+    function inTime(promise, ms = 10000) {
+        let timer;
+        return Promise.race([
+            promise,
+            new Promise((_, no) => { timer = setTimeout(() => no(new Error('timed out')), ms); }),
+        ]).finally(() => clearTimeout(timer));
+    }
     function loadImage(src) {
+        const safe = safePhyloPicAsset(src);
+        if (!safe) return Promise.reject(new Error('invalid image url'));
         const img = new Image();
         img.crossOrigin = 'anonymous';
-        img.src = src;
-        return inTime(img.decode()).then(() => img);
+        img.src = safe;
+        return inTime(img.decode()).then(() => {
+            if (!img.naturalWidth || !img.naturalHeight) throw new Error('empty image');
+            return img;
+        });
     }
 
     // The silhouette in the lineage's colour, smooth, fitted inside w x h (CSS pixels), at
@@ -1310,10 +1441,11 @@
             if (p.state === 'loading') return '';
             if (p.state === 'none') return `<li><b>${esc(display(i))}</b>: no silhouette</li>`;
             const of = p.credit.of && p.credit.of.toLowerCase() !== (D.name[i] || '').toLowerCase() ? ` (silhouette of <i>${esc(p.credit.of)}</i>)` : '';
-            const by = p.credit.by ? `, <a href="${esc(p.credit.link)}" target="_blank" rel="noopener">${esc(p.credit.by)}</a>` : '';
+            const link = safePhyloPicLink(p.credit && p.credit.link);
+            const by = p.credit.by ? (link ? `, <a href="${esc(link)}" target="_blank" rel="noopener noreferrer">${esc(p.credit.by)}</a>` : `, ${esc(p.credit.by)}`) : '';
             return `<li><b>${esc(display(i))}</b>${of}${by}</li>`;
         }).filter(Boolean);
-        el.innerHTML = rows.length ? `Silhouettes from <a href="https://www.phylopic.org/" target="_blank" rel="noopener">PhyloPic</a>: <ul>${rows.join('')}</ul>` : '';
+        el.innerHTML = rows.length ? `Silhouettes from <a href="https://www.phylopic.org/" target="_blank" rel="noopener noreferrer">PhyloPic</a>: <ul>${rows.join('')}</ul>` : '';
     }
 
     function ring(c, x, y, r, color) {
@@ -1356,12 +1488,15 @@
     const EXPAND_PX = 70;
     const OTOL = 'https://api.opentreeoflife.org/v3/';
     const expanding = new Map();   // node -> 'loading' | 'done' | 'none'
+    const expandRetries = new Map();   // node -> { count, retryAfter }
     const wanted = new Set();      // tall tips on screen that could open
     const tier = new Map();        // node inside a family -> { T, n }: the family's crown age and size
     let loadingNow = 0, thinLoaded = 0;   // (the thinnest loaded tip, for the deepest zoom)
 
     function canExpand(i) {
-        return !kids[i].length && nodeId[i] && D.other[i] !== '1' && D.tips[i] !== 1 && !expanding.has(i);
+        if (kids[i].length || !nodeId[i] || D.other[i] === '1' || D.tips[i] === 1 || expanding.has(i)) return false;
+        const retry = expandRetries.get(i);
+        return !retry || Date.now() >= retry.retryAfter;
     }
 
     // Start loading what's wanted, centre of the view first, two at a time
@@ -1374,16 +1509,27 @@
         }
     }
 
-    const post = (endpoint, body) => fetch(OTOL + endpoint, {
+    const post = (endpoint, body, ms = 12000) => fetchWithTimeout(OTOL + endpoint, {
         method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
-    }).then(r => r.ok ? r.json() : null);
+    }, ms).then(r => r.ok ? r.json() : null);
+
+    async function postStrict(endpoint, body, ms = 12000) {
+        const r = await fetchWithTimeout(OTOL + endpoint, {
+            method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+        }, ms);
+        if (r.ok) return r.json();
+        if (r.status === 400 || r.status === 404) return null;
+        throw new Error(`OTOL ${r.status}`);
+    }
 
     const pending = new Map();   // node -> its load, for anything waiting on it
     function expand(i) {
         if (!pending.has(i)) pending.set(i, (async () => {
             expanding.set(i, 'loading');
             loadingNow++;
+            loadNames();   // lazily pull common names once the user starts zooming into families
             schedule('top');
+            let retryAgain = false;
             try {
                 const dates = datesFor(i);
                 let inside = (await fromSynth(i)) || (await fromTaxonomy(i));
@@ -1391,15 +1537,35 @@
                 if (inside && inside.length) {
                     const published = await dates;
                     inside = withForms(inside, published);
-                    if (graft(i, inside, published) === 'again') { expanding.delete(i); loadingNow--; pending.delete(i); schedule(); return; }
+                    if (graft(i, inside, published) === 'again') {
+                        expandRetries.delete(i);
+                        expanding.delete(i);
+                        pending.delete(i);
+                        retryAgain = true;
+                        return;
+                    }
+                    expandRetries.delete(i);
                     expanding.set(i, 'done');
+                } else {
+                    expandRetries.delete(i);
+                    expanding.set(i, 'none');
                 }
-                else expanding.set(i, 'none');
             } catch (e) {
-                expanding.set(i, 'none');
+                const prev = expandRetries.get(i) || { count: 0, retryAfter: 0 };
+                const count = prev.count + 1;
+                pending.delete(i);
+                if (count >= 3) {
+                    expandRetries.delete(i);
+                    expanding.set(i, 'none');
+                } else {
+                    expandRetries.set(i, { count, retryAfter: Date.now() + 10000 * Math.pow(2, count - 1) });
+                    expanding.delete(i);
+                }
+            } finally {
+                loadingNow--;
+                schedule();
             }
-            loadingNow--;
-            schedule();
+            if (retryAgain) schedule();
         })());
         return pending.get(i);
     }
@@ -1429,7 +1595,11 @@
         let f = i;
         while (f >= N0) f = D.parent[f];
         const k = f % SHARDS;
-        if (!dateShards.has(k)) dateShards.set(k, fetch(fresh(`data/dates/${k}.json`)).then(r => r.ok ? r.json() : {}).catch(() => ({})));
+        if (!dateShards.has(k)) {
+            dateShards.set(k, fetchWithTimeout(fresh(`data/dates/${k}.json`), {}, 12000)
+                .then(r => { if (!r.ok) throw new Error(r.status); return r.json(); })
+                .catch(() => { dateShards.delete(k); return {}; }));
+        }
         return dateShards.get(k);
     }
 
@@ -1466,13 +1636,14 @@
         return -1;
     }
     function nodeOfOtt(ott) {
-        for (let v = 0; v < N; v++) if (D.ott[v] === ott && D.name[v]) return v;
-        return -1;
+        if (!ott) return -1;
+        const v = ottToNode.get(ott);
+        return v !== undefined && D.ott[v] === ott && D.name[v] ? v : -1;
     }
 
     // Three levels of the synthetic tree below a node, as plain specs
     async function fromSynth(i) {
-        const r = await post('tree_of_life/subtree', { node_id: nodeId[i], format: 'arguson', height_limit: 3 });
+        const r = await postStrict('tree_of_life/subtree', { node_id: nodeId[i], format: 'arguson', height_limit: 3 });
         if (!r || !r.arguson) return null;
         const spec = n => {
             const name = (n.taxon && n.taxon.name) || '';
@@ -1493,7 +1664,7 @@
     // One level of the taxonomy below a node (its members, unordered, uncounted)
     async function fromTaxonomy(i) {
         if (!D.ott[i]) return null;
-        const r = await post('taxonomy/taxon_info', { ott_id: D.ott[i], include_children: true });
+        const r = await postStrict('taxonomy/taxon_info', { ott_id: D.ott[i], include_children: true });
         if (!r || !r.children) return null;
         const skip = /hidden|barren|environmental|not_otu|viral|hybrid/;
         // Without a tree to go on, members known only from GBIF or IRMNG are left out too:
@@ -1504,15 +1675,20 @@
                          flagged: (c.flags || []).includes('extinct') || !listed(c) }));
         // Species counts, from the synthetic tree, for the members it has (one request; any it
         // doesn't know are left out of the ask and stay uncounted)
+        const byId = new Map(members.map(m => [m.id, m]));
         let ask = members.filter(m => !m.tips && !m.flagged).map(m => m.id);
         for (let tries = 0; ask.length && tries < 2; tries++) {
-            const info = await post('tree_of_life/node_info', { node_ids: ask }).catch(() => null);
+            const resp = await fetchWithTimeout(OTOL + 'tree_of_life/node_info', {
+                method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ node_ids: ask }),
+            }, 12000).catch(() => null);
+            if (!resp || (!resp.ok && resp.status !== 400)) break;
+            const info = await resp.json().catch(() => null);
             if (Array.isArray(info)) {
-                for (const x of info) { const m = members.find(m => m.id === x.query); if (m) m.tips = x.num_tips || 1; }
+                for (const x of info) { const m = byId.get(x.query); if (m) m.tips = x.num_tips || 1; }
                 break;
             }
-            const unknown = new Set(Object.keys((info && info.unknown) || {}));
-            if (!unknown.size) break;
+            const unknown = info && typeof info.unknown === 'object' && info.unknown ? new Set(Object.keys(info.unknown)) : null;
+            if (!unknown || !unknown.size) break;
             ask = ask.filter(id => !unknown.has(id));
         }
         return members;
@@ -1557,15 +1733,23 @@
         gather(specs);
         names.splice(0, names.length, ...new Set(names));
         const range = new Map();   // name -> fossilRange, for the extinct
-        for (let k = 0; k < names.length; k += 120) {
+        for (let k = 0; k < names.length;) {
+            const batch = [];
+            let encLen = 0;
+            while (k < names.length && batch.length < 120) {
+                const enc = encodeURIComponent(names[k]);
+                if (batch.length > 0 && encLen + 3 + enc.length > 1500) break;
+                batch.push(names[k++]);
+                encLen += (batch.length > 1 ? 3 : 0) + enc.length;
+            }
             try {
-                const q = encodeURIComponent(names.slice(k, k + 120).join(','));
-                const r = await fetch(`https://paleobiodb.org/data1.2/taxa/list.json?name=${q}&vocab=pbdb&show=app`).then(r => r.ok ? r.json() : {});
+                const q = encodeURIComponent(batch.join(','));
+                const r = await fetchWithTimeout(`https://paleobiodb.org/data1.2/taxa/list.json?name=${q}&vocab=pbdb&show=app`, {}, 12000).then(r => r.ok ? r.json() : {});
                 for (const rec of r.records || []) {
                     const f = rec.is_extant === 'extinct' && fossilRange(rec);
                     if (f) range.set(rec.taxon_name, f);
                 }
-            } catch (e) { break; }
+            } catch (e) { continue; }
         }
         for (const n of EXTINCT_NAMES) if (!range.has(n)) range.set(n, [0.126, 0.0004, 0.126, 0.0004]);   // gone in historical times
         const sort = list => list.flatMap(sp => {
@@ -1601,6 +1785,7 @@
         while (specs.length === 1 && !D.name[p] && tier.has(p)) {
             const sp = specs[0];
             D.name[p] = sp.name; D.ott[p] = sp.ott; nodeId[p] = sp.id; D.tips[p] = sp.tips; D.rank[p] = rankIndex(sp.rank);
+            registerOtt(p);
             D.common[p] = commonByOtt.get(sp.ott) || ''; repName[p] = sp.name || sp.hint || repName[p];
             const own = dateIn(published, sp.id);
             if (own && own[0] < D.age[D.parent[p]]) { D.age[p] = own[0]; D.dated[p] = own[1]; D.ci[p] = own[2]; }
@@ -1640,6 +1825,7 @@
                 const i = N++;
                 for (const key of ['name', 'parent', 'rank', 'common', 'ott', 'age', 'dated', 'tips', 'spp', 'sppLog', 'sppEst', 'darkLo', 'darkHi', 'other', 'crown', 'first', 'last', 'placed', 'fossilFrom', 'ci', 'crownCi', 'firstAside']) D[key].push(null);
                 D.name[i] = sp.name; D.parent[i] = parent; D.rank[i] = rankIndex(sp.rank); D.common[i] = commonByOtt.get(sp.ott) || ''; D.ott[i] = sp.ott;
+                registerOtt(i);
                 const own = dateIn(published, sp.id);
                 D.age[i] = own ? own[0] : 0; D.dated[i] = own ? own[1] : 2; D.ci[i] = own ? own[2] : null; D.tips[i] = sp.tips;
                 D.other[i] = '0'; D.crown[i] = 0; D.placed[i] = '-';
@@ -1665,8 +1851,9 @@
             if (!D.name[i] && c.length) repName[i] = repName[c.reduce((a, b) => (D.tips[b] > D.tips[a] || D.tips[b] === D.tips[a] && extinct(a) && !extinct(b) ? b : a))];
             if (D.name[i]) addEntry(i, D.name[i], 'latin');
         }
-        layout();
-        colorNodes();
+        dropVeins(p);
+        layoutSubtree(p);
+        colorNodes(p);
         // Let the zoom reach the thinnest new tip
         const thin = Math.min(...added.map(i => y1[i] - y0[i]));
         if (thin > 0) { thinLoaded = Math.min(thinLoaded || 1, thin); kMax = Math.min(MAX_ZOOM, Math.max(kMax, MAX_LEAF_PX / (base * thin))); zoom.scaleExtent([1, kMax]); }
@@ -1723,6 +1910,8 @@
             const room = D.age[D.parent[a]] * 0.97;
             if (D.age[child] * 1.03 >= room) return;
             D.age[a] = D.age[child] * 1.03;
+            dropVeins(a);
+            dropVeins(child);
             if (family) { tier.get(a).T = D.age[a]; return; }
             child = a;
         }
@@ -1831,12 +2020,13 @@
         for (const [i, name] of groupNodes) {
             const s = segOf.get(i);
             if (!s || !s.open || s.yb - s.ya < 46) continue;
-            const x = xOf(D.age[i]) + 6, y = s.yc - 9, box = [x - 2, y - 10, x + c.measureText(name).width + 2, y + 10];
+            const nameW = c.measureText(name).width;
+            const x = xOf(D.age[i]) + 6, y = s.yc - 9, box = [x - 2, y - 10, x + nameW + 2, y + 10];
             if (y < PT + 8 || y > PT + plotH - 6 || x > X1 - 60) continue;
             if ((ties.boxes || []).some(b => box[0] < b[2] && box[2] > b[0] && box[1] < b[3] && box[3] > b[1])) continue;
             c.globalAlpha = comparing ? 0.75 : 1;
             haloText(c, name, x, y, group[i] === 'other' ? colors.ink : nodeColor[i]);
-            written.push([x - 2, y - 10, x + c.measureText(name).width + 2, y + 10]);
+            written.push(box);
         }
         c.globalAlpha = 1;
         // Open groups, named at their branch point
@@ -1889,12 +2079,19 @@
         if (trailEl.dataset.key === key) return;
         trailEl.dataset.key = key;
         // Where you are matters most: a trail too long to fit loses its start, never its end
-        const html = from => (from ? '… › ' : '') + names.slice(from, -1).map(esc).join(' › ')
-            + (names.length - from > 1 ? ' › ' : '') + `<b>${esc(names[names.length - 1])}</b>`;
-        if (!names.length) { trailEl.innerHTML = ''; return; }
+        if (!names.length) { trailEl.textContent = ''; return; }
+        const maxW = Math.max(80, W < 700 ? W - 32 : W - 200);
+        octx.save();
+        octx.font = '500 12px Inter, sans-serif';
         let from = 0;
-        trailEl.innerHTML = html(from);
-        while (from < names.length - 1 && trailEl.scrollWidth > trailEl.clientWidth + 1) trailEl.innerHTML = html(++from);
+        while (from < names.length - 1) {
+            const text = (from ? '… › ' : '') + names.slice(from).join(' › ');
+            if (octx.measureText(text).width <= maxW) break;
+            from++;
+        }
+        octx.restore();
+        trailEl.innerHTML = (from ? '… › ' : '') + names.slice(from, -1).map(esc).join(' › ')
+            + (names.length - from > 1 ? ' › ' : '') + `<b>${esc(names[names.length - 1])}</b>`;
     }
 
     // ---------- hover ----------
@@ -1928,13 +2125,19 @@
         return best;
     }
 
+    function getStageRect() {
+        return stageRect || (stageRect = canvas.getBoundingClientRect());
+    }
+    window.addEventListener('scroll', () => { stageRect = null; }, { passive: true });
+
     let dragging = false, touching = false;   // (touching: the last press was a finger)
     canvas.addEventListener('pointerdown', e => { dragging = true; touching = e.pointerType === 'touch'; });
     window.addEventListener('pointerup', () => { dragging = false; });
+    window.addEventListener('pointercancel', () => { dragging = false; });
     canvas.addEventListener('pointermove', e => {
         if (e.pointerType === 'mouse') touching = false;
         if (dragging && e.buttons) return;
-        const r = canvas.getBoundingClientRect();
+        const r = getStageRect();
         const px = e.clientX - r.left, py = e.clientY - r.top;
         const cell = cellBoxes.find(b => px >= b.x0 && px <= b.x1 && py >= b.y0 && py <= b.y1);
         if (cell) { showCellTip(cell.i, px, py); canvas.classList.add('pointing'); return; }
@@ -1945,8 +2148,12 @@
     });
     canvas.addEventListener('pointerleave', () => { state.hover = -1; hideTip(); schedule('top'); });
     canvas.addEventListener('click', e => {
-        const r = canvas.getBoundingClientRect();
+        const r = getStageRect();
         const px = e.clientX - r.left, py = e.clientY - r.top;
+        if (touching) {
+            const cell = cellBoxes.find(b => px >= b.x0 && px <= b.x1 && py >= b.y0 && py <= b.y1);
+            if (cell) { showCellTip(cell.i, px, py); tipEl.classList.add('tapped'); return; }
+        }
         const i = hitTest(px, py);
         if (i < 0) { if (state.hover >= 0) { state.hover = -1; hideTip(); schedule('top'); } return; }
         hintEl.classList.add('gone');
@@ -1956,11 +2163,12 @@
         if (!tipEl.hidden) showTip(i, px, py);   // (its "click to select" now reads "deselect")
     });
     canvas.addEventListener('dblclick', e => {
-        const r = canvas.getBoundingClientRect();
+        const r = getStageRect();
         const i = hitTest(e.clientX - r.left, e.clientY - r.top);
         if (i >= 0) zoomTo(kids[i].length ? i : D.parent[i]);   // (its two clicks selected and deselected it)
     });
     canvas.addEventListener('keydown', e => {
+        if (!D || !zoom) return;
         const sel = d3.select(canvas), step = plotH * 0.15;
         const go = s => reduceMotion ? s : s.transition().duration(250);
         if (e.key === '+' || e.key === '=') go(sel).call(zoom.scaleBy, 1.6);
@@ -1972,20 +2180,25 @@
         e.preventDefault();
     });
 
-    let tipFor = -1;
+    let tipFor = -1, tipKey = '', tipW = 0, tipH = 0;
     function showTip(i, px, py) {
         tipFor = i;
-        tipEl.innerHTML = tipHtml(i);
-        tipEl.classList.toggle('tapped', touching);
-        tipEl.hidden = false;
-        const tw = tipEl.offsetWidth, th = tipEl.offsetHeight;
+        const key = `n:${i}:${touching ? 1 : 0}:${state.compare.includes(i) ? 1 : 0}:${state.dark}:${theme}`;
+        if (key !== tipKey || tipEl.hidden) {
+            tipKey = key;
+            tipEl.innerHTML = tipHtml(i);
+            tipEl.classList.toggle('tapped', touching);
+            tipEl.hidden = false;
+            tipW = tipEl.offsetWidth;
+            tipH = tipEl.offsetHeight;
+        }
         let x = px + 16, y = py + 14;
-        if (x + tw > W - 8) x = px - tw - 16;
+        if (x + tipW > W - 8) x = px - tipW - 16;
         if (x < 8) x = 8;
-        if (y + th > H - 8) y = Math.max(8, py - th - 14);
-        tipEl.style.left = `${x}px`; tipEl.style.top = `${y}px`;
+        if (y + tipH > H - 8) y = Math.max(8, py - tipH - 14);
+        tipEl.style.transform = `translate3d(${Math.round(x)}px, ${Math.round(y)}px, 0)`;
     }
-    function hideTip() { tipEl.hidden = true; tipEl.classList.remove('tapped'); }
+    function hideTip() { tipKey = ''; tipEl.hidden = true; tipEl.classList.remove('tapped'); }
     // A tapped card stays until a tap elsewhere
     document.addEventListener('pointerdown', e => {
         if (tipEl.classList.contains('tapped') && !tipEl.contains(e.target) && e.target !== canvas) {
@@ -1997,24 +2210,30 @@
         const b = e.target.closest && e.target.closest('button[data-act]');
         if (!b || tipFor < 0) return;
         const i = tipFor;
-        if (b.dataset.act === 'select') { select(i); tipEl.innerHTML = tipHtml(i); }
+        if (b.dataset.act === 'select') { select(i); tipKey = ''; tipEl.innerHTML = tipHtml(i); tipW = tipEl.offsetWidth; tipH = tipEl.offsetHeight; }
         else { hideTip(); zoomTo(kids[i].length ? i : D.parent[i]); }
     });
     // What a row of named-so-far cells means, for that group
     function showCellTip(i, px, py) {
-        const share = namedShare(i), named = D.spp[i] || 0, filled = Math.max(1, Math.min(10, Math.round(share * 10)));
-        const total = share > 0 ? named / share : named;
-        const ratio = share >= 0.95 ? 'nearly all' : share > 0.5 ? `about ${Math.round(share * 100)}%` : `about 1 in ${fmtInt(Math.round(1 / share))}`;
-        tipEl.innerHTML = `<h3><i style="background:${nodeColor[i]}"></i>${esc(display(i))}</h3>`
-            + (D.common[i] ? `<div class="common">${esc(D.common[i])}</div>` : '')
-            + `<p class="cells-say">Science has named <b>${ratio}</b> of its species: ${fmtCount(Math.log10(Math.max(1, named)))} of about ${fmtCount(Math.log10(Math.max(1, total)))} thought to exist.</p>`
-            + `<p class="basis">Each square is a tenth of the species thought to exist. ${filled} filled: named. ${10 - filled} hollow: still to be found${10 - filled ? '' : ' (none, by this estimate)'}. Estimate: ${esc(speciesBasis(i))}; the <em>Unknown</em> setting switches between the low and high ends.</p>`;
-        tipEl.hidden = false;
-        const tw = tipEl.offsetWidth, th = tipEl.offsetHeight;
-        let x = px - tw - 16, y = py + 14;
+        const key = `c:${i}:${state.dark}:${theme}`;
+        if (key !== tipKey || tipEl.hidden) {
+            tipKey = key;
+            const share = namedShare(i), named = D.spp[i] || 0, filled = Math.max(1, Math.min(10, Math.round(share * 10)));
+            const total = share > 0 ? named / share : named;
+            const ratio = share >= 0.95 ? 'nearly all' : share > 0.5 ? `about ${Math.round(share * 100)}%` : `about 1 in ${fmtInt(Math.round(1 / share))}`;
+            tipEl.innerHTML = `<h3><i style="background:${nodeColor[i]}"></i>${esc(display(i))}</h3>`
+                + (D.common[i] ? `<div class="common">${esc(D.common[i])}</div>` : '')
+                + `<p class="cells-say">Science has named <b>${ratio}</b> of its species: ${fmtCount(Math.log10(Math.max(1, named)))} of about ${fmtCount(Math.log10(Math.max(1, total)))} thought to exist.</p>`
+                + `<p class="basis">Each square is a tenth of the species thought to exist. ${filled} filled: named. ${10 - filled} hollow: still to be found${10 - filled ? '' : ' (none, by this estimate)'}. Estimate: ${esc(speciesBasis(i))}; the <em>Unknown</em> setting switches between the low and high ends.</p>`;
+            tipEl.classList.remove('tapped');
+            tipEl.hidden = false;
+            tipW = tipEl.offsetWidth;
+            tipH = tipEl.offsetHeight;
+        }
+        let x = px - tipW - 16, y = py + 14;
         if (x < 8) x = 8;
-        if (y + th > H - 8) y = Math.max(8, py - th - 14);
-        tipEl.style.left = `${x}px`; tipEl.style.top = `${y}px`;
+        if (y + tipH > H - 8) y = Math.max(8, py - tipH - 14);
+        tipEl.style.transform = `translate3d(${Math.round(x)}px, ${Math.round(y)}px, 0)`;
     }
 
     // Figures published for this group itself, with their units and source: how many are alive,
@@ -2096,8 +2315,8 @@
             + (D.common[i] ? `<div class="common">${esc(D.common[i])}</div>` : '')
             + (sub ? `<div class="rank">${esc(sub)}</div>` : '')
             + '<dl>'
-            + (p >= 0 ? `<dt>Split off</dt><dd>${agoOrUndated(D.age[p])}${rangeWords(p)}<span class="basis">${dateBasis(p)}${ciNote(p)}${unresolvedAt(p) ? `; unresolved: one of ${unresolvedAt(p)} lines from that point` : ''}</span></dd>` : '')
-            + (kids[i].length ? `<dt>Diversified</dt><dd>${agoOrUndated(D.age[i])}${rangeWords(i)}<span class="basis">${dateBasis(i)}${ciNote(i)}</span></dd>` : '')
+            + (p >= 0 ? `<dt>Split off</dt><dd>${agoOrUndated(D.age[p])}${rangeWords(p)}<span class="basis">${esc(dateBasis(p))}${ciNote(p)}${unresolvedAt(p) ? `; unresolved: one of ${unresolvedAt(p)} lines from that point` : ''}</span></dd>` : '')
+            + (kids[i].length ? `<dt>Diversified</dt><dd>${agoOrUndated(D.age[i])}${rangeWords(i)}<span class="basis">${esc(dateBasis(i))}${ciNote(i)}</span></dd>` : '')
             + (gone ? fossilRows(i) : livingRows(i, unknown, isSpeciesNode))
             + '</dl>'
             + (trail.length ? `<div class="path">${trail.map(esc).join(' › ')}</div>` : '')
@@ -2210,7 +2429,7 @@
         const v = t / d;
         return `${v < 10 ? v.toFixed(1) : Math.round(v).toLocaleString('en-US')} ${u} of carbon`;
     }
-    const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+    const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
     // ---------- controls ----------
 
@@ -2226,10 +2445,27 @@
     // at the group in the tree that holds it
     // A species or genus below the loaded tree also carries its own OTT id and scientific
     // name (`ott`, `sci`); picking it loads the way down to it
+    function indexEntryInPrefix(e) {
+        if (!byPrefix) return;
+        const seen = new Set();
+        for (const w of e.words) for (const p of [w.slice(0, 1), w.slice(0, 2)]) {
+            if (seen.has(p)) continue;
+            seen.add(p);
+            let bucket = byPrefix.get(p);
+            if (!bucket) { bucket = []; byPrefix.set(p, bucket); }
+            bucket.push(e);
+        }
+    }
     function addEntry(i, label, kind, ott, sci, pref) {
         const key = fold(label);
-        searchIndex.push({ i, label, kind, key, ott, sci, pref, words: key.split(/[\s\-',.()/]+/).filter(Boolean) });
-        byPrefix = null;
+        const e = { i, label, kind, key, ott, sci, pref, words: key.split(/[\s\-',.()/]+/).filter(Boolean) };
+        searchIndex.push(e);
+        if (sci) {
+            let list = bySci.get(sci);
+            if (!list) { list = []; bySci.set(sci, list); }
+            list.push(e);
+        }
+        indexEntryInPrefix(e);
     }
     // Entries by the first one and two letters of each of their words, so a query only
     // looks at names it could match
@@ -2237,15 +2473,7 @@
     function prefixIndex() {
         if (byPrefix) return byPrefix;
         byPrefix = new Map();
-        searchIndex.forEach((e, k) => {
-            const seen = new Set();
-            for (const w of e.words) for (const p of [w.slice(0, 1), w.slice(0, 2)]) {
-                if (seen.has(p)) continue;
-                seen.add(p);
-                if (!byPrefix.has(p)) byPrefix.set(p, []);
-                byPrefix.get(p).push(e);
-            }
-        });
+        for (let k = 0; k < searchIndex.length; k++) indexEntryInPrefix(searchIndex[k]);
         return byPrefix;
     }
     // Lower case, no accents, and spellings that sound alike made alike (elefant, elephant)
@@ -2255,39 +2483,68 @@
             .replace(/\s+/g, ' ').trim();
     }
     const farCache = new Map();   // Open Tree name lookups, by query
-    let namesLoaded = null;
+    let namesLoaded = null, namesReady = false, namesFailed = false;
     const commonByOtt = new Map();   // a species' or genus' everyday name, for the labels
     function loadNames() {
-        if (!namesLoaded) namesLoaded = fetch(fresh('data/names.json'))
-            .then(r => r.ok ? r.json() : [])
-            .then(rows => {
-                for (const [label, i, ott, sci, preferred] of rows) {
-                    addEntry(i, label, 'species', ott, sci, !!preferred);
-                    if (preferred) commonByOtt.set(ott, label);
-                }
-                for (let v = 0; v < N; v++) if (!D.common[v] && commonByOtt.has(D.ott[v])) D.common[v] = commonByOtt.get(D.ott[v]);
-                if (state.compare.length && !$('#compare-result .busy')) compareChanged();
-                else schedule();
-            })
-            .catch(() => {});
+        if (namesReady) return Promise.resolve();
+        if (!namesLoaded) {
+            namesFailed = false;
+            namesLoaded = fetchWithTimeout(fresh('data/names.json'), {}, 30000)
+                .then(r => { if (!r.ok) throw new Error(r.status); return r.json(); })
+                .then(rows => {
+                    for (const row of rows) {
+                        if (typeof row[0] === 'number' && Array.isArray(row[4])) {
+                            const [i, ott, sci, prefIdx, labels] = row;
+                            const validPref = Number.isInteger(prefIdx) && prefIdx >= 0 && prefIdx < labels.length ? prefIdx : -1;
+                            for (let k = 0; k < labels.length; k++) {
+                                const pref = k === validPref;
+                                addEntry(i, labels[k], 'species', ott, sci, pref);
+                                if (pref) commonByOtt.set(ott, labels[k]);
+                            }
+                        } else {
+                            const [label, i, ott, sci, preferred] = row;
+                            addEntry(i, label, 'species', ott, sci, !!preferred);
+                            if (preferred && ott) commonByOtt.set(ott, label);
+                        }
+                    }
+                    namesReady = true;
+                    namesFailed = false;
+                    for (let v = 0; v < N; v++) if (!D.common[v] && commonByOtt.has(D.ott[v])) D.common[v] = commonByOtt.get(D.ott[v]);
+                    if (state.compare.length && !$('#compare-result .busy')) compareChanged();
+                    else schedule();
+                })
+                .catch(() => { namesLoaded = null; namesFailed = true; });
+        }
         return namesLoaded;
     }
 
     // Levenshtein distance, giving up once it's past `max`
+    let edPrev = new Int16Array(128), edCurr = new Int16Array(128);
     function editDistance(a, b, max) {
         if (Math.abs(a.length - b.length) > max) return max + 1;
-        let prev = Array.from({ length: b.length + 1 }, (_, k) => k);
+        const blen = b.length;
+        if (blen + 1 > edPrev.length) {
+            edPrev = new Int16Array(blen + 1);
+            edCurr = new Int16Array(blen + 1);
+        }
+        let prev = edPrev, row = edCurr;
+        for (let k = 0; k <= blen; k++) prev[k] = k;
         for (let x = 1; x <= a.length; x++) {
-            const row = [x];
+            row[0] = x;
             let low = x;
-            for (let y = 1; y <= b.length; y++) {
-                row[y] = Math.min(prev[y] + 1, row[y - 1] + 1, prev[y - 1] + (a[x - 1] === b[y - 1] ? 0 : 1));
-                if (row[y] < low) low = row[y];
+            const ax = a.charCodeAt(x - 1);
+            for (let y = 1; y <= blen; y++) {
+                const sub = prev[y - 1] + (ax === b.charCodeAt(y - 1) ? 0 : 1);
+                const ins = prev[y] + 1;
+                const del = row[y - 1] + 1;
+                const v = ins < del ? (ins < sub ? ins : sub) : (del < sub ? del : sub);
+                row[y] = v;
+                if (v < low) low = v;
             }
             if (low > max) return max + 1;
-            prev = row;
+            const tmp = prev; prev = row; row = tmp;
         }
-        return prev[b.length];
+        return prev[blen];
     }
 
     // The groups a query names, best first: exact, then starts-with, then every word of the
@@ -2343,8 +2600,12 @@
             }
         }
         if (PREFER[q]) {   // the species an everyday word means, by its scientific name
-            const e = searchIndex.find(e => e.sci === PREFER[q] && e.pref) || searchIndex.find(e => e.sci === PREFER[q] && e.key === fold(PREFER[q])) || searchIndex.find(e => e.sci === PREFER[q]);
-            if (e) consider(e, 0);
+            const sciList = bySci.get(PREFER[q]);
+            if (sciList && sciList.length) {
+                const foldedSci = fold(PREFER[q]);
+                const e = sciList.find(e => e.pref) || sciList.find(e => e.key === foldedSci) || sciList[0];
+                if (e) consider(e, 0);
+            }
         }
         if (q.length >= 3) {   // inside a word: only the tree's own names (the long list is species)
             for (const e of searchIndex) if (e.kind !== 'species' && !best.has(taxon(e)) && e.key.includes(q)) consider(e, 3);
@@ -2380,12 +2641,15 @@
     // The search box: a pick (Enter, click) adds the group to the selection and the box
     // empties for the next one
     function attachSearch(input, list, go) {
-        let results = [], active = -1, timer;
-        const close = () => { list.hidden = true; input.setAttribute('aria-expanded', 'false'); input.removeAttribute('aria-activedescendant'); active = -1; };
+        let results = [], active = -1, timer, enterPending = false;
+        const close = () => { list.hidden = true; input.setAttribute('aria-expanded', 'false'); input.removeAttribute('aria-activedescendant'); active = -1; enterPending = false; };
         const render = (more = [], asked = false) => {
             const q = input.value;
             results = VIRUS.test(q.trim()) ? [] : findGroups(q);
             if (q.trim().length < 2) { close(); return; }
+            if (!namesReady && !namesFailed) {
+                loadNames().then(() => { if (document.activeElement === input && input.value.trim().length >= 2) render(); });
+            }
             // (another name for a group here takes its place: Angiospermae → Magnoliopsida)
             const syn = new Set(more.filter(e => e.syn).map(e => e.ott));
             results = results.filter(e => !syn.has(e.ott || D.ott[e.i]));
@@ -2398,11 +2662,11 @@
             results = results.concat(more.filter(e => !have.has(e.ott)));
             if (more.length && (meant || !results.some(e => e.i >= 0 && e.key === fold(q)))) results.sort((a, b) => exact(a) - exact(b));
             results = results.slice(0, 10);
-            // (asked too when nothing here even starts with what was typed)
+            // (asked too when nothing here even starts with what was typed; wait for names.json first)
             const old = OLD_NAMES[fold(q).trim()];
             const few = fossilWord(q) || q.trim().length >= 4 && (results.length < 4 || !results.some(e => e.key.startsWith(fold(q))));
             // (and for one word named nowhere here exactly, which may be a genus: Quercus)
-            const willAsk = !asked && !old && !VIRUS.test(q.trim()) && (few || /^[a-z-]{4,}$/i.test(q.trim()) && !results.some(e => [fold(q), fold(q) + 's'].includes(e.key) || e.sci && fold(e.sci) === fold(q)));
+            const willAsk = (namesReady || namesFailed) && !asked && !old && !VIRUS.test(q.trim()) && (few || /^[a-z-]{4,}$/i.test(q.trim()) && !results.some(e => [fold(q), fold(q) + 's'].includes(e.key) || e.sci && fold(e.sci) === fold(q)));
             const id = input.id;
             list.innerHTML = results.map((e, k) => {
                 const i = e.i, latin = e.kind === 'latin', far = i < 0;
@@ -2421,7 +2685,7 @@
                     + `<span class="ctx">${esc(where.filter(Boolean).join(' · '))}</span></span>`
                     + (chosen ? '<span class="tag">selected</span>' : '')
                     + '</li>';
-            }).join('') || `<li class="none" aria-disabled="true">${old ? esc(old) : willAsk ? 'Looking further…' : VIRUS.test(q.trim())
+            }).join('') || `<li class="none" aria-disabled="true">${old ? esc(old) : !namesReady && !namesFailed ? 'Loading species names…' : willAsk ? 'Looking further…' : VIRUS.test(q.trim())
                 ? 'Viruses aren’t cellular life, and can’t be placed on one tree with it, so they aren’t here.'
                 : `Nothing called “${esc(q.trim())}” in the tree. It holds cellular life, living and fossil; viruses aren’t included.`}</li>`;
             list.hidden = false; input.setAttribute('aria-expanded', 'true');
@@ -2433,12 +2697,13 @@
         let farPending = null;
         const further = (q, few) => {
             const key = q.trim().toLowerCase(), term = fossilWord(q) || q.trim();
-            if (!farCache.has(key)) farCache.set(key, fetch(OTOL + 'tnrs/autocomplete_name', {
+            if (!farCache.has(key)) farCache.set(key, fetchWithTimeout(OTOL + 'tnrs/autocomplete_name', {
                 method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: term }),
-            }).then(r => r.ok ? r.json() : []).catch(() => []));
+            }, 12000).then(r => { if (!r.ok) throw new Error(r.status); return r.json(); })
+                .catch(() => { farCache.delete(key); return []; }));
             return farCache.get(key).then(found => {
                 if (input.value !== q || document.activeElement !== input) return;
-                found = Array.isArray(found) ? found : [];
+                found = Array.isArray(found) ? found.filter(t => t && typeof t.unique_name === 'string' && t.unique_name) : [];
                 // (a leading "Candidatus" isn't part of the name: Candidatus Lokiarchaeota; and a
                 // near miss counts only when nothing has the very name, Protista not Proutista)
                 const bare = n => fold(n).replace(/^candidatus /, '').split(' ')[0];
@@ -2450,17 +2715,17 @@
                     .map(t => ({ i: -1, label: t.unique_name, kind: 'far', key: fold(t.unique_name), ott: t.ott_id, sci: t.unique_name, higher: t.is_higher, words: [] }));
                 // Open Tree found it by another name: a synonym (Compositae is Asteraceae)
                 const other = found.some(t => !t.is_suppressed && !looksLike(t.unique_name)) ? post('tnrs/match_names', { names: [term], do_approximate_matching: false })
-                    .then(d => ((d.results || [])[0] || {}).matches || []).catch(() => []) : Promise.resolve([]);
+                    .then(d => ((d && d.results || [])[0] || {}).matches || []).catch(() => []) : Promise.resolve([]);
                 return other.then(ms => {
                     if (input.value !== q || document.activeElement !== input) return;
-                    const syns = [...new Map(ms.filter(m => m.is_synonym && m.taxon && !m.taxon.is_suppressed).map(m => [m.taxon.ott_id, m])).values()]
+                    const syns = [...new Map(ms.filter(m => m && m.is_synonym && m.taxon && !m.taxon.is_suppressed && typeof m.taxon.unique_name === 'string').map(m => [m.taxon.ott_id, m])).values()]
                         .map(m => ({ i: -1, label: term, kind: 'far', syn: true, key: fold(term), ott: m.taxon.ott_id, sci: m.taxon.unique_name, higher: m.taxon.is_higher, words: [] }));
                     if (syns.length || more.length || !few) { render(syns.concat(more.filter(e => !syns.some(s => s.ott === e.ott))), true); farPending = null; return; }
                 // Nothing there: the Paleobiology Database knows fossils Open Tree doesn't (Dimetrodon)
-                return fetch(`https://paleobiodb.org/data1.2/taxa/auto.json?name=${encodeURIComponent(term)}&limit=5`).then(r => r.ok ? r.json() : {}).catch(() => ({}))
+                return fetchWithTimeout(`https://paleobiodb.org/data1.2/taxa/auto.json?name=${encodeURIComponent(term)}&limit=5`, {}, 12000).then(r => r.ok ? r.json() : {}).catch(() => ({}))
                     .then(d => {
                         if (input.value !== q || document.activeElement !== input) return;
-                        const fossils = [...new Map((d.records || []).filter(r => /^[A-Z][a-z]/.test(r.nam) && looksLike(r.nam)).map(r => [r.nam, r])).values()]   // (scientific names only)
+                        const fossils = [...new Map((d.records || []).filter(r => r && typeof r.nam === 'string' && /^[A-Z][a-z]/.test(r.nam) && looksLike(r.nam)).map(r => [r.nam, r])).values()]   // (scientific names only)
                             .map(r => ({ i: -1, label: r.nam, kind: 'pbdb', key: fold(r.nam), sci: r.nam, words: [] }));
                         render(fossils, true);
                         farPending = null;
@@ -2468,9 +2733,9 @@
                 });
             });
         };
-        const pick = e => { close(); input.value = ''; go(e); };
-        input.addEventListener('focus', () => loadNames().then(() => { if (document.activeElement === input && input.value.trim().length >= 2) render(); }));
-        input.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(render, 70); });
+        const pick = e => { enterPending = false; close(); input.value = ''; go(e); };
+        input.addEventListener('focus', () => loadNames().then(() => { if (namesReady && document.activeElement === input && input.value.trim().length >= 2) render(); }));
+        input.addEventListener('input', () => { enterPending = false; clearTimeout(timer); timer = setTimeout(render, 70); });
         list.addEventListener('mousedown', ev => {
             const li = ev.target.closest('[data-k]');
             if (!li) return;
@@ -2488,13 +2753,41 @@
                 e.preventDefault();
             } else if (e.key === 'Enter') {
                 e.preventDefault();
+                if (enterPending) return;
                 clearTimeout(timer);
+                const snapQ = input.value;
                 if (list.hidden || !results.length) render();   // typed fast and pressed Enter
-                if (farPending && active < 0) { farPending.then(() => { if (results.length) pick(results[0]); }); return; }   // (Open Tree's answer is on its way)
+                if (!namesReady && !namesFailed && active < 0) {
+                    enterPending = true;
+                    loadNames().then(() => {
+                        if (!enterPending || input.value !== snapQ) { enterPending = false; return; }
+                        render();
+                        if (farPending) {
+                            farPending.then(() => {
+                                const still = enterPending && input.value === snapQ;
+                                enterPending = false;
+                                if (still && results.length) pick(results[0]);
+                            });
+                            return;
+                        }
+                        enterPending = false;
+                        if (results.length) pick(results[0]);
+                    });
+                    return;
+                }
+                if (farPending && active < 0) {
+                    enterPending = true;
+                    farPending.then(() => {
+                        const still = enterPending && input.value === snapQ;
+                        enterPending = false;
+                        if (still && results.length) pick(results[0]);
+                    });
+                    return;
+                }   // (Open Tree's answer is on its way)
                 if (results.length) pick(results[Math.max(0, active)]);
             } else if (e.key === 'Escape') close();
         });
-        input.addEventListener('blur', () => setTimeout(close, 120));
+        input.addEventListener('blur', () => { enterPending = false; setTimeout(close, 120); });
     }
 
     // Example selections, while nothing is selected: one click to a finished picture
@@ -2514,22 +2807,41 @@
         $('#reset').addEventListener('click', resetView);
 
         attachSearch($('#search'), $('#search-results'), async e => {
-            const i = await targetOf(e);
-            if (i < 0) return;
-            if (!state.compare.includes(i)) select(i, true);
-            else { compareChanged(); fitTree(); }   // (says why nothing was added)
+            const ticket = ++selectionTicket;
+            try {
+                const res = await targetOf(e);
+                if (ticket !== selectionTicket) return;
+                if (res.error) { busy(''); $('#compare-result').textContent = res.error; return; }
+                if (res.node < 0) return;
+                if (res.note) note = res.note;
+                if (!state.compare.includes(res.node)) select(res.node, true, false);
+                else { compareChanged(); fitTree(); }   // (says why nothing was added)
+            } finally {
+                if (ticket === selectionTicket && $('#compare-result .busy')) busy('');
+            }
         });
         $('#compare-result').addEventListener('click', async e => {
             const b = e.target.closest('button[data-try]');
             if (!b) return;
-            await loadNames();
-            const picks = b.dataset.try.split('|').map(w => findGroups(w, 1)[0]).filter(Boolean);
-            busy(`Finding ${picks.map(p => p.label).join(' and ')}…`);
-            const sel = (await Promise.all(picks.map(targetOf))).filter(i => i >= 0);
-            state.compare = [...new Set(sel)];
-            compareChanged(true);
+            const ticket = ++selectionTicket;
+            try {
+                busy('Loading species names…');
+                await loadNames();
+                if (ticket !== selectionTicket) return;
+                const picks = b.dataset.try.split('|').map(w => findGroups(w, 1)[0]).filter(Boolean);
+                busy(`Finding ${picks.map(p => p.label).join(' and ')}…`);
+                const results = await Promise.all(picks.map(targetOf));
+                if (ticket !== selectionTicket) return;
+                const sel = results.map(r => r.node).filter(i => i >= 0);
+                const notes = results.map(r => r.note).filter(Boolean);
+                if (notes.length) note = notes.join(' ');
+                state.compare = [...new Set(sel)];
+                compareChanged(true);
+            } finally {
+                if (ticket === selectionTicket && $('#compare-result .busy')) busy('');
+            }
         });
-        $('#compare-clear').addEventListener('click', () => { state.compare = []; compareChanged(); });
+        $('#compare-clear').addEventListener('click', () => { ++selectionTicket; state.compare = []; compareChanged(); });
         $('#compare-fit').addEventListener('click', fitTree);
         $('#compare-download').addEventListener('click', () => download(`dendrogram-selection-${META.built || 'data'}.csv`, csv(selectionRows())));
         $('#tree-download').addEventListener('click', () => download(`dendrogram-tree-${META.built || 'data'}.csv`, csv(treeRows())));
@@ -2571,32 +2883,32 @@
     // The node a search result stands for, loading the way down to it if it's a species or
     // genus below what's loaded (named, then, by the everyday word it was found by)
     let note = '';   // said after the next answer: what search couldn't do exactly
+    let selectionTicket = 0;   // a later selection (hash, search, example, clear) wins over one still loading
     async function targetOf(e) {
-        note = '';
         if (PARATAXA.has(e.sci || e.label)) {   // (found by Open Tree's or the Paleobiology Database's own search)
-            $('#compare-result').textContent = `${e.sci || e.label} is a trace-fossil or egg family: it is named for what was found (tracks, nests, eggshell), not for the animals that left them, so the tree doesn’t draw it as a lineage.`;
-            return -1;
+            return { node: -1, note: '', error: `${e.sci || e.label} is a trace-fossil or egg family: it is named for what was found (tracks, nests, eggshell), not for the animals that left them, so the tree doesn’t draw it as a lineage.` };
         }
         if (e.kind === 'pbdb') {   // known only to the Paleobiology Database
             busy(`Finding ${e.label}…`);
             const i = await placeByRecord(e.label, -1);
-            if (i < 0) { busy(''); $('#compare-result').textContent = `Couldn’t place ${e.label} in the tree.`; }
-            return i;
+            if (i < 0) return { node: -1, note: '', error: `Couldn’t place ${e.label} in the tree.` };
+            return { node: i, note: '', error: '' };
         }
-        if (!e.ott) return e.i;
+        if (!e.ott) return { node: e.i, note: '', error: '' };
         const loaded = nodeOfOtt(e.ott);
         if (loaded >= 0) {
             if (state.compare.includes(loaded)) {   // the same branch, by another name (a dog is a wolf)
+                let msg = '';
                 if (fold(e.label) !== fold(D.common[loaded] || '') && fold(e.label) !== fold(D.name[loaded]))
-                    note = `${e.label} is the same branch as ${D.common[loaded] || D.name[loaded]} here (${D.name[loaded]}), already selected${/familiaris|dog/i.test(e.sci + e.label + D.common[loaded]) ? ': the dog is a domesticated form of the gray wolf' : ''}.`;
-                return loaded;
+                    msg = `${e.label} is the same branch as ${D.common[loaded] || D.name[loaded]} here (${D.name[loaded]}), already selected${/familiaris|dog/i.test(e.sci + e.label + D.common[loaded]) ? ': the dog is a domesticated form of the gray wolf' : ''}.`;
+                return { node: loaded, note: msg, error: '' };
             }
             nameAs(loaded, e);
-            return loaded;
+            return { node: loaded, note: '', error: '' };
         }
         busy(`Finding ${e.label}${e.sci && fold(e.sci) !== e.key ? ` (${e.sci})` : ''}…`);
         let i = await reach(e.ott);
-        if (i >= 0 && D.ott[i] === e.ott) { nameAs(i, e); return i; }
+        if (i >= 0 && D.ott[i] === e.ott) { nameAs(i, e); return { node: i, note: '', error: '' }; }
         // Not a branch of its own in Open Tree's tree: hang it beside its relatives instead, a
         // fossil with its dates from the Paleobiology Database, or a living one by its
         // classification, rather than selecting some large group that holds it
@@ -2604,11 +2916,10 @@
         const placed = await placeByRecord(name, i, e.ott);
         if (placed >= 0) {
             nameAs(placed, e, name);
-            return placed;
+            return { node: placed, note: '', error: '' };
         }
-        if (i < 0) { busy(''); $('#compare-result').textContent = `Couldn’t place ${e.label} in the tree.`; return -1; }
-        note = `${e.label} isn’t in the tree as its own branch; selected the nearest group that holds it.`;
-        return i;
+        if (i < 0) return { node: -1, note: '', error: `Couldn’t place ${e.label} in the tree.` };
+        return { node: i, note: `${e.label} isn’t in the tree as its own branch; selected the nearest group that holds it.`, error: '' };
     }
 
     // A species found by an everyday word is called by it (dog, not the wolf it's a form of),
@@ -2630,7 +2941,7 @@
     async function placeByRecord(name, near, ott = 0) {
         let recs = [];
         try {
-            recs = (await inTime(fetch(`https://paleobiodb.org/data1.2/taxa/list.json?name=${encodeURIComponent(name)}&rel=all_parents&show=app&vocab=pbdb`).then(r => r.ok ? r.json() : {}), 12000)).records || [];
+            recs = (await fetchWithTimeout(`https://paleobiodb.org/data1.2/taxa/list.json?name=${encodeURIComponent(name)}&rel=all_parents&show=app&vocab=pbdb`, {}, 12000).then(r => r.ok ? r.json() : {})).records || [];
         } catch (e) { recs = []; }
         let self = recs.find(r => r.taxon_name === name) || recs[recs.length - 1];
         let flags = [];
@@ -2639,7 +2950,7 @@
             flags = (info && info.flags) || [];
             for (const syn of ((info && info.synonyms) || []).filter(isSpecies).slice(0, 3)) {
                 try {
-                    recs = (await inTime(fetch(`https://paleobiodb.org/data1.2/taxa/list.json?name=${encodeURIComponent(syn)}&rel=all_parents&show=app&vocab=pbdb`).then(r => r.ok ? r.json() : {}), 8000)).records || [];
+                    recs = (await fetchWithTimeout(`https://paleobiodb.org/data1.2/taxa/list.json?name=${encodeURIComponent(syn)}&rel=all_parents&show=app&vocab=pbdb`, {}, 8000).then(r => r.ok ? r.json() : {})).records || [];
                 } catch (e) { recs = []; }
                 self = recs.find(r => r.taxon_name === syn);
                 if (self) break;
@@ -2672,6 +2983,7 @@
         const i = N++;
         for (const key of ['name', 'parent', 'rank', 'common', 'ott', 'age', 'dated', 'tips', 'spp', 'sppLog', 'sppEst', 'darkLo', 'darkHi', 'other', 'crown', 'first', 'last', 'placed', 'fossilFrom', 'ci', 'crownCi', 'firstAside']) D[key].push(null);
         D.name[i] = sp.name; D.parent[i] = host; D.rank[i] = rankIndex(sp.rank); D.ott[i] = sp.ott || 0;
+        registerOtt(i);
         D.common[i] = commonByOtt.get(sp.ott) || ''; D.tips[i] = 1; D.other[i] = '0'; D.crown[i] = 0; D.placed[i] = 'x';
         D.first[i] = sp.first; D.last[i] = sp.last; D.spp[i] = sp.last != null ? 0 : 1; D.sppLog[i] = sp.last != null ? null : 0; D.sppEst[i] = '0';
         if (sp.span && sp.span.length) fossilSpan.set(i, sp.span);
@@ -2683,7 +2995,7 @@
         addEntry(i, sp.name, 'latin');
         layout(); colorNodes();
         const thin = y1[i] - y0[i];
-        if (thin > 0) { kMax = Math.min(MAX_ZOOM, Math.max(kMax, MAX_LEAF_PX / (base * thin))); zoom.scaleExtent([1, kMax]); }
+        if (thin > 0) { thinLoaded = Math.min(thinLoaded || 1, thin); kMax = Math.min(MAX_ZOOM, Math.max(kMax, MAX_LEAF_PX / (base * thin))); zoom.scaleExtent([1, kMax]); }
         return i;
     }
     function busy(text) {
@@ -2696,6 +3008,7 @@
     // so its time axis sits above the site bar on first load. Resizing here, before any zoom
     // starts, keeps the resize from cutting that zoom short.
     function fitStage() {
+        stageRect = null;
         const top = stage.getBoundingClientRect().top + window.scrollY;
         document.documentElement.style.setProperty('--stage-top', `${Math.round(top)}px`);
         resize();
@@ -2703,8 +3016,9 @@
 
     // Select a group, or take it out of the selection. From search the view moves to fit
     // the selection; from a click on the chart it stays put (the reader is finding their way).
-    function select(i, refit = false) {
+    function select(i, refit = false, bumpTicket = true) {
         if (D.other[i] === '1') return;
+        if (bumpTicket) ++selectionTicket;
         if (extinct(i) && state.life !== 'all') setLife('all');
         const at = state.compare.indexOf(i);
         if (at >= 0) state.compare.splice(at, 1);
@@ -2730,6 +3044,7 @@
     // After the selection changes: the chips, the written answer, the URL, the view
     let wasChosen = new Set();
     function compareChanged(refit) {
+        tipKey = '';
         computeTies();
         const sel = state.compare;
         // A silhouette that failed for a passing reason gets a fresh try when its group is chosen again
@@ -2760,21 +3075,23 @@
             // also says when it split from its nearest living ones
             const live = p >= 0 && !extinct(i) ? livingSplit(i) : p, gone = live !== p ? relatives(i, p) : [];
             out.innerHTML = `<b>${names([i])[0]}</b>`
-                + (p >= 0 ? ` branched off from ${its} nearest relatives${gone.length ? `, now extinct (${and(gone)}),` : ''} ${aboutAge(D.age[p])}${rangeWords(p)} <span class="note">(${dateBasis(p).replace(/ \(.*\)$/, '')})</span>`
+                + (p >= 0 ? ` branched off from ${its} nearest relatives${gone.length ? `, now extinct (${and(gone)}),` : ''} ${aboutAge(D.age[p])}${rangeWords(p)} <span class="note">(${esc(dateBasis(p).replace(/ \(.*\)$/, ''))})</span>`
                     + (live > 0 && live !== p ? `, and from ${its} nearest living relatives${relatives(i, live, true).length ? ` (${and(relatives(i, live, true))})` : ''} ${aboutAge(D.age[live])}${rangeWords(live)}` : '')
                     + `${unresolvedAt(p) ? ` <span class="note">(one of ${unresolvedAt(p)} lines that branch from that point: which of them are ${its} nearest relatives is unresolved)</span>` : ''}.` : '.')
                 + tally(i, its) + ' Select another to see where they meet.';
         } else if (sel.includes(ties.mrca)) {   // a group and members of it
             const m = ties.mrca, inside = sel.filter(i => i !== m);
+            const rawFirst = inside.length === 1 ? (D.common[inside[0]] || display(inside[0])) : '';
+            const capFirst = rawFirst ? esc(rawFirst[0].toUpperCase() + rawFirst.slice(1)) : '';
             out.innerHTML = `<b>${and(names(inside))}</b> ${inside.length > 1 || isPlural(inside[0]) ? 'are' : 'is'} among the <b>${names([m])[0]}</b>, whose last common ancestor lived ${aboutAge(D.age[m])}${rangeWords(m)}.`
-                + (inside.length === 1 && splitOf(inside[0]) >= 0 ? ` ${names(inside)[0][0].toUpperCase() + names(inside)[0].slice(1)} split from ${isPlural(inside[0]) ? 'their' : 'its'} nearest relatives ${aboutAge(D.age[splitOf(inside[0])], false)}.` : '');
+                + (inside.length === 1 && splitOf(inside[0]) >= 0 ? ` ${capFirst} split from ${isPlural(inside[0]) ? 'their' : 'its'} nearest relatives ${aboutAge(D.age[splitOf(inside[0])], false)}.` : '');
         } else {
             const m = ties.mrca;
             const others = ties.joins.filter(j => j.v !== m);
             // Fossils hung from the ancestor itself by classification, far younger than it (a Neanderthal under Homo)
             const placedBy = sel.filter(i => D.placed[i] === 'x' && D.parent[i] === m && D.first[i] != null && D.first[i] < D.age[m] * 0.25);
             out.innerHTML = `The last common ancestor of ${sel.length === 2 ? and(names(sel)) : `all ${sel.length}`} lived ${aboutAge(D.age[m])}${rangeWords(m)}`
-                + ` (${dateBasis(m).replace(/ \(.*\)$/, '')}), `
+                + ` (${esc(dateBasis(m).replace(/ \(.*\)$/, ''))}), `
                 + (D.name[m] ? `the ancestor of all <strong>${esc(plainName(m))}</strong>.` : `${esc(splitWords(m, sel.length === 2 ? sel : []))}.`)
                 + (m === 0 && !sel.some(i => group[i] === 'bacteria') && sel.some(i => group[i] === 'archaea')
                     ? ' <span class="note">But many biologists now place eukaryotes inside the Archaea, which would make this ancestor about two billion years old.</span>'
@@ -2816,7 +3133,11 @@
             '# Fossil data from the Paleobiology Database (https://paleobiodb.org) under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/); this file is derived from it'];
     }
     function csv(rows) {
-        const cell = v => v == null ? '' : /[",\n]/.test(String(v)) ? `"${String(v).replace(/"/g, '""')}"` : String(v);
+        const cell = v => {
+            if (v == null) return '';
+            let s = typeof v === 'string' && /^[=+\-@\t\r]/.test(v) ? `'${v}` : String(v);
+            return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+        };
         return [...attribution(), ...rows.map(r => r.map(cell).join(','))].join('\n') + '\n';
     }
     function download(name, text) {
@@ -2837,7 +3158,7 @@
             rows.push([display(i), D.common[i], rankName(i), D.ott[i] || null, extinct(i) ? 'extinct' : 'living', round(D.first[i]), round(D.last[i], 4),
                 p >= 0 ? round(D.age[p], 2) : null, ...(p >= 0 && ciOf(p) ? ciOf(p) : [null, null, null]),
                 p >= 0 ? dateBasis(p) : null, p >= 0 ? dateSource(p) : null, ...speciesCells(i), share == null ? null : round(share, 3),
-                ...publishedCells(i), D.placed[i] === 'x' ? 'classification' : 'phylogeny', path.join(' > ')]);
+                ...publishedCells(i), D.placed[i] === 's' ? 'stem_classification' : D.placed[i] === 'x' ? 'classification' : 'phylogeny', path.join(' > ')]);
         }
         const m = ties.mrca;
         if (m >= 0) rows.push([`common ancestor: ${ancestorName(m)}`, '', rankName(m), D.ott[m] || null, '', null, null, round(D.age[m], 2),
@@ -2851,7 +3172,7 @@
         for (let i = 0; i < N0; i++) rows.push([i, D.parent[i], D.name[i], D.common[i], rankName(i), D.ott[i] || null, round(D.age[i], 2),
             ...(ciOf(i) || [null, null, null]), dateBasis(i), dateSource(i),
             extinct(i) ? 'extinct' : 'living', round(D.first[i]), round(D.last[i], 4), ...speciesCells(i), ...publishedCells(i),
-            D.placed[i] === 'x' ? 'classification' : 'phylogeny']);
+            D.placed[i] === 's' ? 'stem_classification' : D.placed[i] === 'x' ? 'classification' : 'phylogeny']);
         return rows;
     }
     // Species, as counts: described (living, or for the extinct their fossil species), and the
@@ -2880,36 +3201,42 @@
     }
     function writeHash() {
         const want = hashOf(state.compare);
-        if (location.hash !== want) history.replaceState(null, '', want || location.pathname + location.search);
+        if (location.hash !== want) {
+            try { history.replaceState(null, '', want || location.pathname + location.search); } catch (e) {}
+        }
     }
-    let hashReads = 0;   // (a later address wins over one still loading)
     async function readHash() {
         const m = location.hash.match(/^#compare=(\d+(?::[^,:]*)?(?:,\d+(?::[^,:]*)?)*)$/);
         if (!m) {   // (back to the page with nothing selected)
-            if (!location.hash && state.compare.length) { state.compare = []; compareChanged(); }
+            if (!location.hash && state.compare.length) { ++selectionTicket; state.compare = []; compareChanged(); }
             return;
         }
         if (location.hash === hashOf(state.compare)) return;
-        const ticket = ++hashReads;
-        const asked = new Map();   // ott -> the word it was found by, if any
-        const parts = m[1].split(',');
-        for (const part of parts) {
-            const [o, word] = part.split(':');
-            if (asked.size < MAX_COMPARE && !asked.has(+o)) { try { asked.set(+o, word ? decodeURIComponent(word) : ''); } catch (e) { asked.set(+o, ''); } }
+        const ticket = ++selectionTicket;
+        try {
+            const asked = new Map();   // ott -> the word it was found by, if any
+            const parts = m[1].split(',');
+            for (const part of parts) {
+                const [o, word] = part.split(':');
+                if (asked.size < MAX_COMPARE && !asked.has(+o)) { try { asked.set(+o, word ? decodeURIComponent(word) : ''); } catch (e) { asked.set(+o, ''); } }
+            }
+            const otts = [...asked.keys()];
+            if (otts.some(o => nodeOfOtt(o) < 0)) busy('Loading the shared selection…');
+            if ([...asked.values()].some(Boolean)) await loadNames();
+            if (ticket !== selectionTicket) return;
+            const found = await Promise.all(otts.map(o => reach(o)));
+            if (ticket !== selectionTicket) return;
+            // Only a word the names list has for that species is taken from the address
+            found.forEach((i, k) => {
+                const e = asked.get(otts[k]) && searchIndex.find(e => e.kind === 'species' && e.ott === otts[k] && e.label === asked.get(otts[k]));
+                if (i >= 0 && e && D.ott[i] === e.ott) nameAs(i, e);
+            });
+            state.compare = [...new Set(found.filter(i => i >= 0 && D.name[i]))];
+            if (new Set(parts.map(x => x.split(':')[0])).size > MAX_COMPARE) note = `The link names ${new Set(parts.map(x => x.split(':')[0])).size} groups; up to ${MAX_COMPARE} can be selected at once, so the first ${MAX_COMPARE} are shown.`;
+            compareChanged(true);
+        } finally {
+            if (ticket === selectionTicket && $('#compare-result .busy')) busy('');
         }
-        const otts = [...asked.keys()];
-        if (otts.some(o => nodeOfOtt(o) < 0)) busy('Loading the shared selection…');
-        if ([...asked.values()].some(Boolean)) await loadNames();
-        const found = await Promise.all(otts.map(o => reach(o)));
-        if (ticket !== hashReads) return;
-        // Only a word the names list has for that species is taken from the address
-        found.forEach((i, k) => {
-            const e = asked.get(otts[k]) && searchIndex.find(e => e.kind === 'species' && e.ott === otts[k] && e.label === asked.get(otts[k]));
-            if (i >= 0 && e && D.ott[i] === e.ott) nameAs(i, e);
-        });
-        state.compare = [...new Set(found.filter(i => i >= 0 && D.name[i]))];
-        if (new Set(parts.map(x => x.split(':')[0])).size > MAX_COMPARE) note = `The link names ${new Set(parts.map(x => x.split(':')[0])).size} groups; up to ${MAX_COMPARE} can be selected at once, so the first ${MAX_COMPARE} are shown.`;
-        compareChanged(true);
     }
 
     // ---------- legend, table, sources ----------

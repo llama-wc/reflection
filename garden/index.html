@@ -7,31 +7,24 @@ title: Garden
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="referrer" content="strict-origin-when-cross-origin">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; connect-src 'self' https://fonts.googleapis.com https://fonts.gstatic.com; frame-src 'self'; base-uri 'self'; form-action 'self'; object-src 'none'">
     <title>Mac Wall</title>
+    <meta name="description" content="Mac Wall is a data analyst who builds tools that turn messy data into clear answers.">
+    <meta property="og:type" content="website">
+    <meta property="og:title" content="Mac Wall | Data Analyst">
+    <meta property="og:description" content="Mac Wall is a data analyst who builds tools that turn messy data into clear answers.">
+    <meta property="og:url" content="https://mac-wall.com/">
+    <meta property="og:image" content="https://mac-wall.com/og-image.png">
+    <meta name="twitter:card" content="summary_large_image">
     <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-    <script src="/theme.js"></script>
-    <script>
-        // If the garden can't start (a script fails to load or throws, or it still isn't
-        // up after 10 s), show the page on its own instead; see gardenFallback in theme.js.
-        // garden.js removes body.booting once the first page is showing.
-        (function () {
-            const starting = () => !document.body || document.body.classList.contains('booting');
-            let gone = false;
-            const fallBack = () => {
-                if (gone || !starting() || !window.gardenFallback) return;
-                gone = true;
-                window.gardenFallback();
-            };
-            addEventListener('error', e => {
-                if (e instanceof ErrorEvent || (e.target && e.target.tagName === 'SCRIPT')) fallBack();
-            }, true);
-            addEventListener('unhandledrejection', fallBack);
-            setTimeout(fallBack, 10000);
-        })();
-    </script>
+    <script src="/theme.js?v=2"></script>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=Oswald:wght@500;700&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="/garden/garden.css?v=32">
-    <script src="/garden/vendor/d3.v7.min.js"></script>
+    <link rel="stylesheet" href="/garden/garden.css?v=33">
+    <script src="/garden/vendor/d3.v7.min.js" defer></script>
+    <script src="/garden/garden.js?v=51" defer></script>
 </head>
 <body class="booting">
     <!-- The board: every page on the site is a card, pinned in a region -->
@@ -42,13 +35,13 @@ title: Garden
                     <!-- Lengths of yarn (drawn by _dev/yarn-texture.py, 180 x 14 board px) repeated along each
                          string; see drawStrings in garden.js -->
                     <pattern id="yarn-red" patternUnits="userSpaceOnUse" x="0" y="-7" width="180" height="14">
-                        <image href="/garden/yarn-red.png?v=2" width="180" height="14" preserveAspectRatio="none"/>
+                        <image href="/garden/yarn-red.png?v=3" width="180" height="14" preserveAspectRatio="none"/>
                     </pattern>
                     <pattern id="yarn-lit" patternUnits="userSpaceOnUse" x="0" y="-7" width="180" height="14">
-                        <image href="/garden/yarn-lit.png?v=2" width="180" height="14" preserveAspectRatio="none"/>
+                        <image href="/garden/yarn-lit.png?v=3" width="180" height="14" preserveAspectRatio="none"/>
                     </pattern>
                     <pattern id="yarn-grey" patternUnits="userSpaceOnUse" x="0" y="-7" width="180" height="14">
-                        <image href="/garden/yarn-grey.png?v=2" width="180" height="14" preserveAspectRatio="none"/>
+                        <image href="/garden/yarn-grey.png?v=3" width="180" height="14" preserveAspectRatio="none"/>
                     </pattern>
                 </defs>
             </svg>
@@ -78,29 +71,26 @@ title: Garden
 
     <script id="garden-data" type="application/json">
     {
-        "regions": {{ site.data.garden.regions | jsonify }},
-        "pages": {{ site.data.garden.pages | jsonify }},
-        "hubLinks": {{ site.data.garden.hub_links | jsonify }},
-        "titles": {{ site.data.garden_titles | jsonify }},
+        "regions": {{ site.data.garden.regions | jsonify | replace: '<', '\u003c' }},
+        "pages": {{ site.data.garden.pages | jsonify | replace: '<', '\u003c' }},
+        "hubLinks": {{ site.data.garden.hub_links | jsonify | replace: '<', '\u003c' }},
+        "titles": {{ site.data.garden_titles | jsonify | replace: '<', '\u003c' }},
         "notes": [
             {%- for post in site.posts %}
             {
-                "id": {{ post.url | jsonify }},
-                "title": {{ post.title | jsonify }},
+                "id": {{ post.url | jsonify | replace: '<', '\u003c' }},
+                "title": {{ post.title | jsonify | replace: '<', '\u003c' }},
                 "kind": "Note",
-                "url": {{ post.url | jsonify }},
+                "url": {{ post.url | jsonify | replace: '<', '\u003c' }},
                 "date": "{{ post.date | date: '%Y-%m-%d' }}",
-                "description": {{ post.description | jsonify }},
-                "project": {{ post.project | jsonify }},
-                "author": {{ post.author | jsonify }},
-                "html": {{ post.content | jsonify }}
+                "description": {{ post.description | jsonify | replace: '<', '\u003c' }},
+                "project": {{ post.project | jsonify | replace: '<', '\u003c' }},
+                "author": {{ post.author | jsonify | replace: '<', '\u003c' }},
+                "hrefs": [{%- assign _first = true -%}{%- assign _dq = post.content | split: 'href="' -%}{%- for _chunk in _dq offset: 1 -%}{%- assign _u = _chunk | split: '"' | first | replace: '&amp;', '&' -%}{%- if _u != '' -%}{%- unless _first -%},{%- endunless -%}{{ _u | jsonify | replace: '<', '\u003c' }}{%- assign _first = false -%}{%- endif -%}{%- endfor -%}{%- assign _sq = post.content | split: "href='" -%}{%- for _chunk in _sq offset: 1 -%}{%- assign _u = _chunk | split: "'" | first | replace: '&amp;', '&' -%}{%- if _u != '' -%}{%- unless _first -%},{%- endunless -%}{{ _u | jsonify | replace: '<', '\u003c' }}{%- assign _first = false -%}{%- endif -%}{%- endfor -%}]
             }{% unless forloop.last %},{% endunless %}
             {%- endfor %}
         ]
     }
     </script>
-    <!-- Draws pages into snapshots for their cards (MIT, garden/vendor/modern-screenshot.LICENSE) -->
-    <script src="/garden/vendor/modern-screenshot.js"></script>
-    <script src="/garden/garden.js?v=50"></script>
 </body>
 </html>
